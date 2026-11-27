@@ -1,0 +1,108 @@
+# --- Python Core & Packaging ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# --- Virtual Environments ---
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+.conda/
+
+# --- Jupyter & Interactive Notebooks ---
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/*
+profile_default/
+ipython_config.py
+
+# --- Machine Learning Data & Artifacts ---
+# Raw & processed datasets (use DVC or cloud storage instead)
+data/
+datasets/
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.hdf5
+*.h5
+*.tfrecord
+*.npy
+*.npz
+*.pkl
+*.pickle
+
+# Model weights & checkpoints
+models/
+checkpoints/
+weights/
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.bin
+*.ckpt
+*.joblib
+*.pb
+*.tflite
+
+# --- Experiment Tracking & Logs ---
+logs/
+*.log
+wandb/
+mlruns/
+mlartifacts/
+runs/
+tensorboard/
+*.tfevents*
+lightning_logs/
+neptune/
+.dvc/cache/
+
+# --- Secrets & Local Config ---
+.env
+.env.*
+*.local
+secrets.json
+credentials.json
+
+# --- Testing, Linting & Type Checking ---
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.dmypy.json
+.ruff_cache/
+
+# --- IDEs & OS ---
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
