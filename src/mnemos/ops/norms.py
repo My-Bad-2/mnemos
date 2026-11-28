@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+
+def rms_norm(x: Tensor, weight: Tensor | None = None, eps: float = 1e-6) -> Tensor:
+    """Fused RMSNorm."""
+    orig_dtype = x.dtype
+    norm_shape = (x.shape[-1],)
+
+    if orig_dtype == torch.float16:
+        w_f32 = weight.to(torch.float32) if weight is not None else None
+        return F.rms_norm(x.to(torch.float32), norm_shape, w_f32, eps).to(orig_dtype)
+
+    if weight is not None and weight.dtype != orig_dtype:
+        weight = weight.to(orig_dtype)
+    return F.rms_norm(x, norm_shape, weight, eps)
+
+
+def add_rms_norm(
+    x: Tensor, residual: Tensor | None = None, weight: Tensor | None = None, eps: float = 1e-6
+) -> tuple[Tensor, Tensor]:
+    """Fusable pre-norm residual step: returns `(rms_norm(x + residual), x + residual)`."""
+    updated = x
+    if residual is not None:
+        updated = x + residual
+    return rms_norm(updated, weight, eps), updated
+
+
+def qk_norm(q: Tensor, k: Tensor, eps: float = 1e-6) -> tuple[Tensor, Tensor]:
+    """Parameter-free per-head RMSNorm on Q and K before rotary positions."""
+    return rms_norm(q, None, eps), rms_norm(k, None, eps)
+
+
+class RMSNorm(nn.Module):
+    """Learned-gain, zero-bias RMSNorm with FSDP2/meta-device `reset_parameters()`."""
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        if dim <= 0:
+            raise ValueError(f"dim must be positive, got {dim}.")
+        if eps <= 0.0:
+            raise ValueError(f"eps must be positive, got {eps}.")
+
+        self.dim = dim
+        self.eps = eps
+        self.weight = nn.Parameter(torch.empty(dim))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.ones_(self.weight)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return rms_norm(x, self.weight, self.eps)
