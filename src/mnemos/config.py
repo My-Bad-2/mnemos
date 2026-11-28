@@ -15,13 +15,18 @@ Copyright [2026] [Yash Verms]
 from __future__ import annotations
 
 import hashlib
-from enum import IntEnum
+import math
+from datetime import date
+from enum import IntEnum, StrEnum
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mnemos import __version__
+
+if TYPE_CHECKING:
+    from typing import Self
 
 
 class SpecialByte(IntEnum):
@@ -173,3 +178,190 @@ class CheckpointMeta(BaseModel):
     data_manifest_hash: str = "none"
     step: int = Field(default=0, ge=0)
     config: EngineConfig
+
+
+class DataBucket(StrEnum):
+    """Latin-script corpus buckets for MNEMOS training and held-out evaluation."""
+
+    ENGLISH = "english"
+    CODE = "code"
+    MATH = "math"
+    FRENCH = "french"
+    GERMAN = "german"
+
+
+class LicenseClass(StrEnum):
+    """Permitted open-licensed / public-domain classes (NC/ND/proprietary structurally excluded)."""
+
+    PUBLIC_DOMAIN = "public_domain"
+    PERMISSIVE = "permissive"
+    CC_BY = "cc_by"
+    CC_BY_SA = "cc_by_sa"
+
+
+class ShardManifestEntry(BaseModel):
+    """Immutable provenance record for a single deduplicated document inside a uint8 byte shard."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    doc_id: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+    license: LicenseClass
+    url: str = Field(min_length=1)
+    date: str = Field(description="ISO-8601 date (YYYY-MM-DD) of source publication or snapshot.")
+    bucket: DataBucket
+    split: Literal["train", "val", "test"]
+    num_bytes: int = Field(gt=0)
+    xxhash64: str = Field(pattern=r"^[0-9a-f]{16}$")
+    shard_id: int = Field(ge=0)
+    byte_offset: int = Field(ge=0)
+
+    @field_validator("date")
+    @classmethod
+    def _validate_iso_date(cls, value: str) -> str:
+        # Strict calendar validation (rejects e.g. 2026-02-30)
+        date.fromisoformat(value)
+        return value
+
+    def to_jsonl(self) -> str:
+        """Serialize to a compact single-line JSONL record."""
+        return self.model_dump_json()
+
+    @classmethod
+    def from_jsonl(cls, line: str) -> Self:
+        """Deserialize from a single JSONL manifest line."""
+        return cls.model_validate_json(line)
+
+
+class Phase1ModelConfig(BaseModel):
+    """Architecture config for Phase 1 Model A (ByteBigram) and Model B (8-byte context ByteMLP).
+
+    Default values match MNEMOS Plan §7.8 exactly: 1,197,824 parameters.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    vocab_size: int = Field(default=256, ge=256, le=VOCAB_SIZE)
+    context_len: int = Field(default=8, ge=1, le=64)
+    embed_dim: int = Field(default=64, ge=8)
+    hidden_dims: tuple[int, ...] = Field(default=(1024, 512), min_length=1)
+    use_bias: bool = True
+    bigram_smoothing: float = Field(default=1.0, gt=0.0)
+
+    @field_validator("hidden_dims")
+    @classmethod
+    def _validate_hidden_dims(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if any(dim <= 0 for dim in value):
+            msg = f"All hidden_dims must be strictly positive, got {value}."
+            raise ValueError(msg)
+        return value
+
+    @property
+    def expected_mlp_params(self) -> int:
+        """Analytically compute exact parameter count of ByteMLP for architecture verification."""
+        total = self.vocab_size * self.embed_dim
+        in_dim = self.context_len * self.embed_dim
+        for out_dim in self.hidden_dims:
+            total += in_dim * out_dim + (out_dim if self.use_bias else 0)
+            in_dim = out_dim
+        total += in_dim * self.vocab_size + (self.vocab_size if self.use_bias else 0)
+        return total
+
+    def config_hash(self) -> str:
+        """Deterministic 16-hex-char SHA-256 fingerprint of canonical JSON representation."""
+        return hashlib.sha256(self.model_dump_json().encode("utf-8")).hexdigest()[:16]
+
+
+class MonitorConfig(BaseModel):
+    """Settings for the non-blocking custom Matplotlib live telemetry window & PNG summary."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = False
+    save_png: bool = True
+    png_dpi: int = Field(default=160, ge=72, le=600)
+    update_every_steps: int = Field(default=10, ge=1)
+    min_refresh_sec: float = Field(default=0.25, gt=0.0)
+    ema_alpha: float = Field(default=0.08, gt=0.0, le=1.0)
+    max_points: int = Field(default=2000, ge=100)
+    window_title: str = Field(default="MNEMOS · Live Training Telemetry", min_length=1)
+    figsize: tuple[float, float] = (12.5, 7.5)
+
+    @field_validator("figsize")
+    @classmethod
+    def _validate_figsize(cls, value: tuple[float, float]) -> tuple[float, float]:
+        width, height = value
+        if width <= 0.0 or height <= 0.0:
+            msg = f"figsize dimensions must be positive, got {value}."
+            raise ValueError(msg)
+        return value
+
+
+class TrainConfig(BaseModel):
+    """Phase 1 training budget, schedule, checkpointing, and live monitor configuration."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_name: str = Field(default="mnemos-p1-ngram-1m", min_length=1)
+    seed: int = Field(default=1337, ge=0)
+    total_bytes: int = Field(default=50_000_000, gt=0)
+    batch_size: int = Field(default=256, ge=1)
+    context_len: int = Field(default=8, ge=1, le=64)
+    lr: float = Field(default=3e-3, gt=0.0)
+    min_lr_ratio: float = Field(default=0.1, ge=0.0, le=1.0)
+    warmup_frac: float = Field(default=0.05, ge=0.0, lt=1.0)
+    beta1: float = Field(default=0.9, gt=0.0, lt=1.0)
+    beta2: float = Field(default=0.95, gt=0.0, lt=1.0)
+    weight_decay: float = Field(default=0.1, ge=0.0)
+    grad_clip: float = Field(default=1.0, gt=0.0)
+    z_loss_weight: float = Field(default=1e-4, ge=0.0)
+    log_every_steps: int = Field(default=50, ge=1)
+    eval_every_steps: int = Field(default=1000, ge=1)
+    checkpoint_every_steps: int = Field(default=5000, ge=1)
+    keep_last_checkpoints: int = Field(default=3, ge=1)
+    compile_model: bool = False
+    model: Phase1ModelConfig = Field(default_factory=Phase1ModelConfig)
+    monitor: MonitorConfig = Field(default_factory=MonitorConfig)
+
+    @model_validator(mode="after")
+    def _check_context_alignment(self) -> Self:
+        if self.context_len != self.model.context_len:
+            msg = (
+                f"TrainConfig.context_len ({self.context_len}) must match "
+                f"model.context_len ({self.model.context_len})."
+            )
+            raise ValueError(msg)
+        return self
+
+    @property
+    def window_bytes(self) -> int:
+        """Bytes per training window (context_len input bytes + 1 target byte)."""
+        return self.context_len + 1
+
+    @property
+    def target_bytes_per_step(self) -> int:
+        """Target byte predictions evaluated per optimizer step."""
+        return self.batch_size
+
+    @property
+    def total_steps(self) -> int:
+        """Total optimizer steps required to cover `total_bytes` target predictions."""
+        return math.ceil(self.total_bytes / self.target_bytes_per_step)
+
+    @property
+    def warmup_steps(self) -> int:
+        """Number of linear warmup steps derived from `warmup_frac`."""
+        return int(self.total_steps * self.warmup_frac)
+
+    def config_hash(self) -> str:
+        """Deterministic 16-hex-char SHA-256 fingerprint for checkpoint compatibility checks."""
+        return hashlib.sha256(self.model_dump_json().encode("utf-8")).hexdigest()[:16]
+
+    def to_json(self) -> str:
+        """Serialize to formatted JSON."""
+        return self.model_dump_json(indent=2)
+
+    @classmethod
+    def from_json(cls, payload: str) -> Self:
+        """Deserialize from JSON string."""
+        return cls.model_validate_json(payload)

@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import time
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn.functional as F
+
+from mnemos.data.loader import ByteWindowLoader
+from mnemos.device import autocast_ctx, probe_device
+from mnemos.models.ngram import LN2, ByteBigram
+
+if TYPE_CHECKING:
+    from mnemos.data.loader import ShardCorpus
+    from mnemos.models.ngram import ByteMLP
+
+BIGRAM_MIN_REDUCTION_OVER_UNIGRAM: float = 0.15  # >= 15% lower BPB than unigram entropy
+MLP_MIN_REDUCTION_OVER_BIGRAM: float = 0.10  # >= 10% lower BPB than bigram
+
+
+@dataclass(frozen=True, slots=True)
+class EvalResult:
+    """Canonical bits-per-byte evaluation result for a model on a held-out split."""
+
+    model_name: str
+    split: str
+    bpb: float
+    ce_nats: float
+    num_bytes: int
+    elapsed_s: float
+    bytes_per_sec: float
+
+
+@dataclass(frozen=True, slots=True)
+class Phase1GateReport:
+    """Full held-out BPB comparison and gate pass/fail report."""
+
+    split: str
+    num_bytes: int
+    unigram_bpb: float
+    bigram_bpb: float
+    mlp_bpb: float
+    bigram_reduction_pct: float
+    mlp_reduction_pct: float
+    bigram_gate_passed: bool
+    mlp_gate_passed: bool
+
+    @property
+    def passed(self) -> bool:
+        return self.bigram_gate_passed and self.mlp_gate_passed
+
+    def to_dict(self) -> dict[str, object]:
+        out = asdict(self)
+        out["passed"] = self.passed
+        return out
+
+
+def evaluate_unigram_bpb(corpus: ShardCorpus) -> EvalResult:
+    """Compute exact empirical unigram Shannon entropy (BPB) over `corpus`."""
+    t0 = time.perf_counter()
+    bpb, num_bytes = ByteBigram.unigram_entropy_corpus(corpus)
+    elapsed = max(time.perf_counter() - t0, 1e-9)
+    return EvalResult(
+        model_name="unigram",
+        split=corpus.split,
+        bpb=bpb,
+        ce_nats=bpb * LN2,
+        num_bytes=num_bytes,
+        elapsed_s=elapsed,
+        bytes_per_sec=num_bytes / elapsed,
+    )
+
+
+def evaluate_bigram_bpb(bigram: ByteBigram, corpus: ShardCorpus) -> EvalResult:
+    """Compute exact held-out bigram BPB across all shards of `corpus`."""
+    t0 = time.perf_counter()
+    bpb, num_bytes = bigram.evaluate_corpus_bpb(corpus)
+    elapsed = max(time.perf_counter() - t0, 1e-9)
+    return EvalResult(
+        model_name="byte_bigram",
+        split=corpus.split,
+        bpb=bpb,
+        ce_nats=bpb * LN2,
+        num_bytes=num_bytes,
+        elapsed_s=elapsed,
+        bytes_per_sec=num_bytes / elapsed,
+    )
+
+
+@torch.inference_mode()
+def evaluate_mlp_bpb(
+    model: ByteMLP,
+    corpus: ShardCorpus,
+    *,
+    batch_size: int = 1024,
+    device: torch.device | str = "cpu",
+    max_bytes: int | None = None,
+    use_autocast: bool = False,
+) -> EvalResult:
+    """Compute exact byte-weighted BPB for `ByteMLP` over `corpus` (handles uneven tail batches).
+
+    Accumulates summed cross-entropy in `float64` to eliminate mean-of-means bias and restores
+    `model.training` cleanly on exit.
+    """
+    dev = torch.device(device)
+    amp_spec = probe_device(dev) if use_autocast else None
+    was_training = model.training
+    model.eval()
+
+    loader = ByteWindowLoader(
+        corpus,
+        batch_size=batch_size,
+        context_len=model.config.context_len,
+        shuffle=False,
+        loop=False,
+        drop_last=False,
+        device=dev,
+    )
+
+    total_nats = 0.0
+    total_bytes = 0
+    t0 = time.perf_counter()
+    try:
+        for batch in loader:
+            context = batch.context
+            target = batch.target
+            count = batch.num_bytes
+
+            if max_bytes is not None and (total_bytes + count) > max_bytes:
+                keep = max_bytes - total_bytes
+                if keep <= 0:
+                    break
+                context = context[:keep]
+                target = target[:keep]
+                count = keep
+
+            ctx = autocast_ctx(amp_spec) if amp_spec is not None else nullcontext()
+            with ctx:
+                logits = model(context)
+            logits_f32 = logits.float() if logits.dtype != torch.float32 else logits
+            batch_nats = F.cross_entropy(logits_f32, target, reduction="sum")
+            total_nats += float(batch_nats.item())
+            total_bytes += count
+
+            if max_bytes is not None and total_bytes >= max_bytes:
+                break
+    finally:
+        model.train(was_training)
+
+    if total_bytes == 0:
+        raise ValueError(f"Evaluated 0 bytes on split '{corpus.split}'.")
+
+    elapsed = max(time.perf_counter() - t0, 1e-9)
+    ce_nats = total_nats / total_bytes
+    bpb = ce_nats / LN2
+    return EvalResult(
+        model_name="byte_mlp",
+        split=corpus.split,
+        bpb=bpb,
+        ce_nats=ce_nats,
+        num_bytes=total_bytes,
+        elapsed_s=elapsed,
+        bytes_per_sec=total_bytes / elapsed,
+    )
+
+
+def evaluate_phase1_gate(
+    bigram: ByteBigram,
+    mlp: ByteMLP,
+    corpus: ShardCorpus,
+    *,
+    batch_size: int = 1024,
+    device: torch.device | str = "cpu",
+    max_bytes: int | None = None,
+    use_autocast: bool = False,
+) -> Phase1GateReport:
+    """Evaluate Unigram, Model A (ByteBigram), and Model B (ByteMLP) against Plan §7.8 gates."""
+    uni = evaluate_unigram_bpb(corpus)
+    big = evaluate_bigram_bpb(bigram, corpus)
+    mlp_res = evaluate_mlp_bpb(
+        mlp,
+        corpus,
+        batch_size=batch_size,
+        device=device,
+        max_bytes=max_bytes,
+        use_autocast=use_autocast,
+    )
+
+    bigram_red = (uni.bpb - big.bpb) / uni.bpb
+    mlp_red = (big.bpb - mlp_res.bpb) / big.bpb
+    return Phase1GateReport(
+        split=corpus.split,
+        num_bytes=mlp_res.num_bytes,
+        unigram_bpb=uni.bpb,
+        bigram_bpb=big.bpb,
+        mlp_bpb=mlp_res.bpb,
+        bigram_reduction_pct=bigram_red * 100.0,
+        mlp_reduction_pct=mlp_red * 100.0,
+        bigram_gate_passed=bigram_red >= BIGRAM_MIN_REDUCTION_OVER_UNIGRAM,
+        mlp_gate_passed=mlp_red >= MLP_MIN_REDUCTION_OVER_BIGRAM,
+    )

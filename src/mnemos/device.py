@@ -95,9 +95,9 @@ def get_device(preferred: str | None = None) -> torch.device:
     return torch.device("cpu")
 
 
-def probe_device(preferred: str | None = None) -> DeviceSpec:
+def probe_device(preferred: str | torch.device | None = None) -> DeviceSpec:
     """Probe and freeze device capabilities once to avoid runtime overhead in hot loops."""
-    device = get_device(preferred)
+    device = preferred if isinstance(preferred, torch.device) else get_device(preferred)
     backend: BackendType = device.type  # type: ignore[assignment]
 
     if backend == "cuda":

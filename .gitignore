@@ -40,7 +40,6 @@ ipython_config.py
 
 # --- Machine Learning Data & Artifacts ---
 # Raw & processed datasets (use DVC or cloud storage instead)
-data/
 datasets/
 *.csv
 *.tsv
@@ -55,7 +54,7 @@ datasets/
 *.pickle
 
 # Model weights & checkpoints
-models/
+#models/
 checkpoints/
 weights/
 *.pt

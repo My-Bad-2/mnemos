@@ -11,11 +11,17 @@ from mnemos.config import (
     NUM_UTF8_ROLES,
     VOCAB_SIZE,
     CheckpointMeta,
+    DataBucket,
     EngineConfig,
+    LicenseClass,
     ModeFlag,
+    MonitorConfig,
     OptimConfig,
+    Phase1ModelConfig,
+    ShardManifestEntry,
     SourceTag,
     SpecialByte,
+    TrainConfig,
     UTF8Role,
     source_loss_weights,
 )
@@ -105,3 +111,118 @@ def test_checkpoint_meta_serialization() -> None:
     raw = meta.model_dump_json()
     restored = CheckpointMeta.model_validate_json(raw)
     assert restored == meta
+
+
+@pytest.mark.bpb
+def test_phase1_model_config_exact_plan_param_count() -> None:
+    cfg = Phase1ModelConfig()
+    # Plan §7.8: 256*64 + (512*1024+1024) + (1024*512+512) + (512*256+256) = 1,197,824
+    assert cfg.expected_mlp_params == 1_197_824
+    assert len(cfg.config_hash()) == 16
+    assert cfg.config_hash() == Phase1ModelConfig().config_hash()
+
+    with pytest.raises(ValidationError):
+        Phase1ModelConfig(hidden_dims=())
+    with pytest.raises(ValidationError):
+        Phase1ModelConfig(hidden_dims=(512, 0))
+    with pytest.raises(ValidationError):
+        Phase1ModelConfig(vocab_size=128)
+    with pytest.raises(ValidationError):
+        Phase1ModelConfig(bigram_smoothing=0.0)
+
+
+@pytest.mark.bpb
+def test_shard_manifest_entry_validation_and_jsonl_roundtrip() -> None:
+    entry = ShardManifestEntry(
+        doc_id="cc-0001",
+        source="common_corpus",
+        license=LicenseClass.PUBLIC_DOMAIN,
+        url="https://example.org/doc/0001",
+        date="2026-11-27",
+        bucket=DataBucket.ENGLISH,
+        split="train",
+        num_bytes=4096,
+        xxhash64="0123456789abcdef",
+        shard_id=0,
+        byte_offset=0,
+    )
+    restored = ShardManifestEntry.from_jsonl(entry.to_jsonl())
+    assert restored == entry
+
+    # Non-open licenses (NC/ND/proprietary) must be rejected at schema level
+    with pytest.raises(ValidationError):
+        ShardManifestEntry(
+            doc_id="bad-lic",
+            source="unknown",
+            license="cc_by_nc",  # type: ignore[arg-type]
+            url="https://example.org/bad",
+            date="2026-11-27",
+            bucket=DataBucket.ENGLISH,
+            split="train",
+            num_bytes=128,
+            xxhash64="0123456789abcdef",
+            shard_id=0,
+            byte_offset=0,
+        )
+
+    # Reject bad xxhash64 format and impossible calendar dates
+    with pytest.raises(ValidationError):
+        ShardManifestEntry(
+            doc_id="bad-hash",
+            source="common_corpus",
+            license=LicenseClass.PERMISSIVE,
+            url="https://example.org/bad",
+            date="2026-11-27",
+            bucket=DataBucket.CODE,
+            split="val",
+            num_bytes=128,
+            xxhash64="NOT_A_VALID_HASH",
+            shard_id=0,
+            byte_offset=0,
+        )
+    with pytest.raises(ValidationError):
+        ShardManifestEntry(
+            doc_id="bad-date",
+            source="common_corpus",
+            license=LicenseClass.CC_BY,
+            url="https://example.org/bad",
+            date="2026-02-30",
+            bucket=DataBucket.MATH,
+            split="test",
+            num_bytes=128,
+            xxhash64="0123456789abcdef",
+            shard_id=0,
+            byte_offset=0,
+        )
+
+
+@pytest.mark.viz
+def test_monitor_config_validation_and_defaults() -> None:
+    cfg = MonitorConfig()
+    assert cfg.enabled is False
+    assert cfg.save_png is True
+    assert cfg.min_refresh_sec == 0.25
+
+    with pytest.raises(ValidationError):
+        MonitorConfig(ema_alpha=0.0)
+    with pytest.raises(ValidationError):
+        MonitorConfig(max_points=50)
+    with pytest.raises(ValidationError):
+        MonitorConfig(figsize=(-10.0, 6.0))
+
+
+@pytest.mark.bpb
+def test_train_config_consistency_hash_and_json_roundtrip() -> None:
+    cfg = TrainConfig()
+    assert cfg.window_bytes == 9
+    assert cfg.target_bytes_per_step == 256
+    assert cfg.total_steps == 195_313
+    assert cfg.warmup_steps == int(195_313 * 0.05)
+
+    restored = TrainConfig.from_json(cfg.to_json())
+    assert restored == cfg
+    assert restored.config_hash() == cfg.config_hash()
+
+    # Mismatched context_len between TrainConfig and Phase1ModelConfig must fail fast
+    with pytest.raises(ValidationError, match="context_len"):
+        TrainConfig(context_len=16, model=Phase1ModelConfig(context_len=8))

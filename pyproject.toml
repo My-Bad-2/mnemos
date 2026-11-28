@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mnemos"
-version = "0.0.1"
-description = "MNEMOS Phase 0: verified building blocks, delta-rule v2, Muon/AdamW, safetensors I/O, and gate tests."
+version = "0.1.0"
+description = "MNEMOS Phase 1: byte-level sharding, n-gram/MLP learners, canonical BPB eval."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
@@ -44,6 +44,16 @@ cpu = [
     "torch>=2.15.0",
 ]
 
+data = [
+    "datasets>=3.2",
+    "zstandard>=0.23",
+    "xxhash>=3.5",
+]
+
+viz = [
+    "matplotlib>=3.9"
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.3",
@@ -57,7 +67,11 @@ dev = [
 ]
 
 [project.scripts]
-mnemos-gate = "mnemos.cli.gate:main"
+mnemos-gate = "mnemos.cli.gate:main"          # Phase 0 verification loop
+mnemos-shard = "mnemos.cli.shard:main"        # Build u8 byte shards + provenance manifest
+mnemos-train = "mnemos.cli.train:main"        # Train Phase 1 models (+ optional --live-plot)
+mnemos-eval = "mnemos.cli.eval:main"          # Canonical held-out BPB evaluator
+mnemos-monitor = "mnemos.cli.monitor:main"    # Standalone live Matplotlib watcher for metrics.jsonl
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mnemos"]
@@ -86,7 +100,7 @@ torch = [
 target-version = "py312"
 line-length = 100
 src = ["src", "tests"]
-exclude = ["checkpoints", "golden", ".venv"]
+exclude = ["checkpoints", "golden", "data", "runs", ".venv"]
 
 [tool.ruff.lint]
 select = [
@@ -129,7 +143,7 @@ typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"
 include = ["src", "tests"]
-exclude = ["checkpoints", "golden", ".venv"]
+exclude = ["checkpoints", "golden", "data", "runs", ".venv"]
 reportMissingTypeStubs = false
 reportUnknownMemberType = false
 reportUnknownVariableType = false
@@ -148,6 +162,8 @@ markers = [
     "eng: Phase 0 engine unit tests, double-precision 1e-6 gradcheck, and bit-identical determinism",
     "golden: Golden-tensor parity tests (1e-5 f32 tolerance)",
     "halu: Source-tag zero-gradient mask and suffix-automaton quote tests",
+    "bpb: Phase 1+ bits-per-byte evaluation, shard pipeline, and learner gate tests",
+    "viz: Live Matplotlib telemetry monitor tests (runs headless via Agg)",
     "gpu: Requires an NVIDIA CUDA GPU",
     "tpu: Requires a Google Cloud / Kaggle TPU via TorchTPU",
 ]
