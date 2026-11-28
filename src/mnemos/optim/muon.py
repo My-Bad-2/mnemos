@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import torch
+from torch import Tensor, nn
+from torch.optim import AdamW, Muon
+
+from mnemos.nn.layers import Linear
+
+if TYPE_CHECKING:
+    from mnemos.config import OptimConfig
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterSplit:
+    """Deterministic partition of parameters into Muon, AdamW-decay, and AdamW-no-decay."""
+
+    muon_params: list[nn.Parameter]
+    adam_decay_params: list[nn.Parameter]
+    adam_no_decay_params: list[nn.Parameter]
+
+
+def split_parameters(model: nn.Module) -> ParameterSplit:
+    """Route 2-D hidden `Linear(use_muon=True)` weights to Muon and everything else to AdamW.
+
+    1-D parameters (RMSNorm gains, biases, scalars) go to `adam_no_decay_params` so weight
+    decay never shrinks normalization gains or gate biases.
+    """
+    muon_ids: set[int] = set()
+    for module in model.modules():
+        if isinstance(module, Linear) and module.use_muon and module.weight.requires_grad:
+            muon_ids.add(id(module.weight))
+
+    muon_params: list[nn.Parameter] = []
+    adam_decay_params: list[nn.Parameter] = []
+    adam_no_decay_params: list[nn.Parameter] = []
+    seen: set[int] = set()
+
+    for param in model.parameters():
+        pid = id(param)
+        if not param.requires_grad or pid in seen:
+            continue
+        seen.add(pid)
+
+        if pid in muon_ids and param.ndim == 2:
+            muon_params.append(param)
+        elif param.ndim >= 2:
+            adam_decay_params.append(param)
+        else:
+            adam_no_decay_params.append(param)
+
+    return ParameterSplit(
+        muon_params=muon_params,
+        adam_decay_params=adam_decay_params,
+        adam_no_decay_params=adam_no_decay_params,
+    )
+
+
+class MnemosOptim:
+    """Unified wrapper over native `torch.optim.Muon` + `torch.optim.AdamW`."""
+
+    def __init__(self, model: nn.Module, cfg: OptimConfig) -> None:
+        self.cfg = cfg
+        self.split = split_parameters(model)
+        self.all_params: list[nn.Parameter] = (
+            self.split.muon_params + self.split.adam_decay_params + self.split.adam_no_decay_params
+        )
+
+        self.muon: Muon | None = (
+            Muon(
+                self.split.muon_params,
+                lr=cfg.lr,
+                weight_decay=cfg.weight_decay,
+                momentum=cfg.muon_momentum,
+                nesterov=cfg.muon_nesterov,
+                ns_coefficients=cfg.muon_ns_coeffs,
+                ns_steps=cfg.muon_ns_steps,
+                adjust_lr_fn="match_rms_adamw",
+            )
+            if self.split.muon_params
+            else None
+        )
+
+        adam_groups: list[dict[str, Any]] = []
+        if self.split.adam_decay_params:
+            adam_groups.append(
+                {"params": self.split.adam_decay_params, "weight_decay": cfg.weight_decay}
+            )
+        if self.split.adam_no_decay_params:
+            adam_groups.append({"params": self.split.adam_no_decay_params, "weight_decay": 0.0})
+
+        use_fused = bool(adam_groups and all(p.is_cuda for g in adam_groups for p in g["params"]))
+        self.adamw: AdamW | None = (
+            AdamW(
+                adam_groups,
+                lr=cfg.lr,
+                betas=cfg.adam_betas,
+                eps=cfg.adam_eps,
+                fused=use_fused,
+            )
+            if adam_groups
+            else None
+        )
+
+    def zero_grad(self, *, set_to_none: bool = True) -> None:
+        if self.muon is not None:
+            self.muon.zero_grad(set_to_none=set_to_none)
+        if self.adamw is not None:
+            self.adamw.zero_grad(set_to_none=set_to_none)
+
+    def clip_gradients(self, max_norm: float | None = None) -> Tensor:
+        limit = self.cfg.grad_clip_norm if max_norm is None else max_norm
+        return torch.nn.utils.clip_grad_norm_(self.all_params, max_norm=limit)
+
+    def set_lr(self, lr: float) -> None:
+        if self.muon is not None:
+            for g in self.muon.param_groups:
+                g["lr"] = lr
+        if self.adamw is not None:
+            for g in self.adamw.param_groups:
+                g["lr"] = lr
+
+    def step(self) -> None:
+        if self.muon is not None:
+            self.muon.step()
+        if self.adamw is not None:
+            self.adamw.step()
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "muon": self.muon.state_dict() if self.muon is not None else None,
+            "adamw": self.adamw.state_dict() if self.adamw is not None else None,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if self.muon is not None and state.get("muon") is not None:
+            self.muon.load_state_dict(state["muon"])
+        if self.adamw is not None and state.get("adamw") is not None:
+            self.adamw.load_state_dict(state["adamw"])
+
+
+def build_optimizer(model: nn.Module, cfg: OptimConfig) -> MnemosOptim:
+    """Factory creating the unified native Muon + AdamW optimizer."""
+    return MnemosOptim(model, cfg)
+
+
+def wsd_lr_multiplier(
+    step: int,
+    *,
+    total_steps: int,
+    warmup_steps: int,
+    decay_steps: int = 0,
+    min_ratio: float = 0.0,
+) -> float:
+    """Warmup-Stable-Decay (or Warmup-Cosine when decay_steps == total_steps - warmup_steps)."""
+    if total_steps <= 0:
+        raise ValueError(f"total_steps must be positive, got {total_steps}.")
+
+    if step < 0:
+        raise ValueError(f"step must be non-negative, got {step}.")
+
+    if warmup_steps > 0 and step < warmup_steps:
+        return (step + 1) / warmup_steps
+
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if decay_steps > 0 and step >= decay_start:
+        progress = min(1.0, (step - decay_start) / decay_steps)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_ratio + (1.0 - min_ratio) * cosine
+
+    return 1.0
