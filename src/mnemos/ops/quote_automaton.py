@@ -1,5 +1,5 @@
 """
-Copyright [2026] [Yash Verms]
+Copyright [2026] [Yash Verma]
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -10,6 +10,7 @@ Copyright [2026] [Yash Verms]
    distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
+   limitations under the License.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ DEFAULT_CLOSE_BYTES: tuple[int, ...] = (ord('"'),)
 
 
 class QuoteAutomaton:
-    """Linear-time byte-level Suffix Automaton for exact-by-construction quoting.."""
+    """Linear-time byte-level Suffix Automaton for exact-by-construction quoting."""
 
     __slots__ = ("_last", "_length", "_link", "_source_count", "_total_bytes", "_trans")
 
@@ -51,6 +52,10 @@ class QuoteAutomaton:
     @property
     def total_bytes(self) -> int:
         return self._total_bytes
+
+    def _validate_state(self, state: int) -> None:
+        if state < 0 or state >= len(self._trans):
+            raise IndexError(f"Automaton state {state} out of range [0, {len(self._trans)}).")
 
     def _append_symbol(self, symbol: int) -> None:
         length = self._length
@@ -89,6 +94,8 @@ class QuoteAutomaton:
     def add_source(self, source: bytes | bytearray | memoryview | str) -> None:
         """Index a new source document in O(len(source)) time without allowing cross-source quotes."""
         raw = source.encode("utf-8") if isinstance(source, str) else bytes(source)
+        if not raw:
+            return
         if self._source_count > 0:
             # Unique negative sentinel prevents bridging the end of one source to the start of the next
             self._append_symbol(-self._source_count)
@@ -111,6 +118,7 @@ class QuoteAutomaton:
 
     def next_state(self, state: int, byte: int) -> int | None:
         """Advance one byte in O(1); returns None if `byte` cannot continue a verbatim quote."""
+        self._validate_state(state)
         if byte < 0 or byte > 255:
             return None
         return self._trans[state].get(byte)
@@ -120,11 +128,20 @@ class QuoteAutomaton:
         state: int,
         *,
         close_bytes: Iterable[int] = DEFAULT_CLOSE_BYTES,
+        vocab_size: int = VOCAB_SIZE,
     ) -> list[int]:
-        """Return all valid next byte IDs from `state`, always including closing quote byte(s)."""
+        """Return deduplicated valid next byte IDs from `state`, including closing quote byte(s)."""
+        self._validate_state(state)
+        if vocab_size <= 0:
+            raise ValueError(f"vocab_size must be positive, got {vocab_size}.")
+
         trans = self._trans[state]
-        allowed = [b for b in trans if 0 <= b <= 255]
-        allowed.extend(cb for cb in close_bytes if 0 <= cb < VOCAB_SIZE and cb not in trans)
+        allowed = [b for b in trans if 0 <= b < min(256, vocab_size)]
+        seen = set(allowed)
+        for cb in close_bytes:
+            if 0 <= cb < vocab_size and cb not in seen:
+                seen.add(cb)
+                allowed.append(cb)
         return allowed
 
     def allowed_mask(
@@ -136,16 +153,24 @@ class QuoteAutomaton:
         device: torch.device | None = None,
     ) -> Tensor:
         """Return a boolean `(vocab_size,)` mask of valid next bytes at `state`."""
-        mask = torch.zeros(vocab_size, dtype=torch.bool, device=device)
-        valid = self.allowed_bytes(state, close_bytes=close_bytes)
+        valid = self.allowed_bytes(state, close_bytes=close_bytes, vocab_size=vocab_size)
+        mask = torch.zeros(vocab_size, dtype=torch.bool)
         if valid:
-            idx = torch.tensor(valid, dtype=torch.long, device=device)
-            mask.index_fill_(0, idx, True)
-        return mask
+            mask[valid] = True
+        return mask if device is None else mask.to(device=device)
 
-    def cursor(self, *, close_bytes: tuple[int, ...] = DEFAULT_CLOSE_BYTES) -> QuoteCursor:
+    def cursor(
+        self,
+        *,
+        close_bytes: tuple[int, ...] = DEFAULT_CLOSE_BYTES,
+        close_precedence: bool = True,
+    ) -> QuoteCursor:
         """Create a lightweight per-stream cursor starting at the root state."""
-        return QuoteCursor(automaton=self, close_bytes=close_bytes)
+        return QuoteCursor(
+            automaton=self,
+            close_bytes=close_bytes,
+            close_precedence=close_precedence,
+        )
 
 
 @dataclass(slots=True)
@@ -154,6 +179,7 @@ class QuoteCursor:
 
     automaton: QuoteAutomaton
     close_bytes: tuple[int, ...] = DEFAULT_CLOSE_BYTES
+    close_precedence: bool = True
     state: int = 0
     closed: bool = False
 
@@ -165,11 +191,14 @@ class QuoteCursor:
         """Consume one emitted byte; returns True if valid (or closing quote), False otherwise."""
         if self.closed:
             return False
+        if self.close_precedence and byte in self.close_bytes:
+            self.closed = True
+            return True
         nxt = self.automaton.next_state(self.state, byte)
         if nxt is not None:
             self.state = nxt
             return True
-        if byte in self.close_bytes:
+        if not self.close_precedence and byte in self.close_bytes:
             self.closed = True
             return True
         return False
@@ -189,4 +218,6 @@ class QuoteCursor:
             close_bytes=self.close_bytes,
             device=logits.device,
         )
+        if not bool(mask.any()):
+            raise ValueError("QuoteCursor has no valid next bytes (empty allowed mask).")
         return torch.where(mask, logits, float("-inf"))

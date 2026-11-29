@@ -1,5 +1,5 @@
 """
-Copyright [2026] [Yash Verms]
+Copyright [2026] [Yash Verma]
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -10,12 +10,15 @@ Copyright [2026] [Yash Verms]
    distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
+   limitations under the License.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import os
+import tempfile
 from datetime import date
 from enum import IntEnum, StrEnum
 from pathlib import Path
@@ -76,9 +79,10 @@ NUM_SOURCE_TAGS: int = len(SourceTag)
 NUM_MODES: int = len(ModeFlag)
 
 
-def source_loss_weights(mode: ModeFlag) -> tuple[float, ...]:
+def source_loss_weights(mode: ModeFlag | int) -> tuple[float, ...]:
     """Return per-SourceTag loss weights (1.0 trusted, 0.0 own_output/unknown, mode-gated imagined)."""
-    imagined_w = 1.0 if mode is ModeFlag.CREATIVE else 0.0
+    resolved = ModeFlag(mode)
+    imagined_w = 1.0 if resolved is ModeFlag.CREATIVE else 0.0
     weights = {
         SourceTag.DOCUMENT: 1.0,
         SourceTag.USER: 1.0,
@@ -95,7 +99,7 @@ def source_loss_weights(mode: ModeFlag) -> tuple[float, ...]:
 class OptimConfig(BaseModel):
     """Muon + AdamW optimizer hyperparameters."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     lr: float = Field(default=1e-3, gt=0.0)
     weight_decay: float = Field(default=0.1, ge=0.0)
@@ -103,12 +107,12 @@ class OptimConfig(BaseModel):
 
     # AdamW (embeddings, heads, norms, gates, scalars)
     adam_betas: tuple[float, float] = (0.9, 0.95)
-    adam_eps: float = Field(default=1e-8, ge=0.0)
+    adam_eps: float = Field(default=1e-8, gt=0.0)
 
-    # Muon (2-D hidden weight matrices)
+    # Muon (2-D hidden weight matrices); native Muon(adjust_lr_fn="match_rms_adamw") uses 0.2 scaling
     muon_momentum: float = Field(default=0.95, ge=0.0, lt=1.0)
     muon_nesterov: bool = True
-    muon_ns_steps: int = Field(default=5, ge=1, le=20)
+    muon_ns_steps: int = Field(default=5, ge=1)
     muon_ns_coeffs: tuple[float, float, float] = (3.445, -4.7750, 2.0315)
     muon_rms_scale: float = Field(default=0.2, gt=0.0)
 
@@ -124,9 +128,9 @@ class OptimConfig(BaseModel):
 class EngineConfig(BaseModel):
     """Core engine geometry, numerics, and optimizer settings."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    vocab_size: int = Field(default=VOCAB_SIZE, ge=256)
+    vocab_size: int = Field(default=VOCAB_SIZE, ge=256, le=VOCAB_SIZE)
     d_model: int = Field(default=384, ge=16)
     n_heads: int = Field(default=6, ge=1)
     head_dim: int = Field(default=64, ge=8)
@@ -160,7 +164,17 @@ class EngineConfig(BaseModel):
     def to_json_file(self, path: str | Path) -> None:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.tmp.", dir=str(target.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(self.model_dump_json(indent=2) + "\n")
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def from_json_file(cls, path: str | Path) -> Self:
@@ -170,7 +184,7 @@ class EngineConfig(BaseModel):
 class CheckpointMeta(BaseModel):
     """Metadata embedded in every safetensors checkpoint header."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     schema_version: int = 1
     code_version: str = __version__
@@ -202,7 +216,7 @@ class LicenseClass(StrEnum):
 class ShardManifestEntry(BaseModel):
     """Immutable provenance record for a single deduplicated document inside a uint8 byte shard."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     doc_id: str = Field(min_length=1)
     source: str = Field(min_length=1)
@@ -239,10 +253,10 @@ class Phase1ModelConfig(BaseModel):
     Default values match MNEMOS Plan §7.8 exactly: 1,197,824 parameters.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     vocab_size: int = Field(default=256, ge=256, le=VOCAB_SIZE)
-    context_len: int = Field(default=8, ge=1, le=64)
+    context_len: int = Field(default=8, ge=1)
     embed_dim: int = Field(default=64, ge=8)
     hidden_dims: tuple[int, ...] = Field(default=(1024, 512), min_length=1)
     use_bias: bool = True
@@ -275,16 +289,16 @@ class Phase1ModelConfig(BaseModel):
 class MonitorConfig(BaseModel):
     """Settings for the non-blocking custom Matplotlib live telemetry window & PNG summary."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     enabled: bool = False
     save_png: bool = True
-    png_dpi: int = Field(default=160, ge=72, le=600)
+    png_dpi: int = Field(default=160, gt=0)
     update_every_steps: int = Field(default=10, ge=1)
     min_refresh_sec: float = Field(default=0.25, gt=0.0)
     ema_alpha: float = Field(default=0.08, gt=0.0, le=1.0)
-    max_points: int = Field(default=2000, ge=100)
-    window_title: str = Field(default="MNEMOS · Live Training Telemetry", min_length=1)
+    max_points: int | None = Field(default=None, ge=1)
+    window_title: str = Field(default="MNEMOS — Training Telemetry", min_length=1)
     figsize: tuple[float, float] = (12.5, 7.5)
 
     @field_validator("figsize")
@@ -300,13 +314,15 @@ class MonitorConfig(BaseModel):
 class TrainConfig(BaseModel):
     """Phase 1 training budget, schedule, checkpointing, and live monitor configuration."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     run_name: str = Field(default="mnemos-p1-ngram-1m", min_length=1)
     seed: int = Field(default=1337, ge=0)
-    total_bytes: int = Field(default=50_000_000, gt=0)
+    total_bytes: int | None = Field(default=None, gt=0)
+    epochs: float | None = Field(default=None, gt=0.0)
+    max_steps: int | None = Field(default=None, ge=0)
     batch_size: int = Field(default=256, ge=1)
-    context_len: int = Field(default=8, ge=1, le=64)
+    context_len: int = Field(default=8, ge=1)
     lr: float = Field(default=3e-3, gt=0.0)
     min_lr_ratio: float = Field(default=0.1, ge=0.0, le=1.0)
     warmup_frac: float = Field(default=0.05, ge=0.0, lt=1.0)
@@ -318,8 +334,10 @@ class TrainConfig(BaseModel):
     log_every_steps: int = Field(default=50, ge=1)
     eval_every_steps: int = Field(default=1000, ge=1)
     checkpoint_every_steps: int = Field(default=5000, ge=1)
-    keep_last_checkpoints: int = Field(default=3, ge=1)
+    keep_last_checkpoints: int | None = Field(default=None, ge=0)
     compile_model: bool = False
+    deterministic: bool = False
+    window_chunk_len: int = Field(default=1, ge=1)
     model: Phase1ModelConfig = Field(default_factory=Phase1ModelConfig)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
 
@@ -344,14 +362,22 @@ class TrainConfig(BaseModel):
         return self.batch_size
 
     @property
-    def total_steps(self) -> int:
-        """Total optimizer steps required to cover `total_bytes` target predictions."""
-        return math.ceil(self.total_bytes / self.target_bytes_per_step)
+    def total_steps(self) -> int | None:
+        """Configured step limit from `total_bytes` / `max_steps`, or `None` if unlimited."""
+        byte_steps = (
+            math.ceil(self.total_bytes / self.target_bytes_per_step)
+            if self.total_bytes is not None
+            else None
+        )
+        if byte_steps is not None and self.max_steps is not None:
+            return min(byte_steps, self.max_steps)
+        return byte_steps if byte_steps is not None else self.max_steps
 
     @property
     def warmup_steps(self) -> int:
-        """Number of linear warmup steps derived from `warmup_frac`."""
-        return int(self.total_steps * self.warmup_frac)
+        """Number of linear warmup steps derived from `warmup_frac` (0 when unbounded)."""
+        steps = self.total_steps
+        return int(steps * self.warmup_frac) if steps is not None else 0
 
     def config_hash(self) -> str:
         """Deterministic 16-hex-char SHA-256 fingerprint for checkpoint compatibility checks."""

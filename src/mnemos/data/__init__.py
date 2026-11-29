@@ -1,6 +1,32 @@
 from __future__ import annotations
 
+from mnemos.data.download import (
+    ArchiveSecurityError,
+    CredentialsError,
+    DownloadError,
+    DownloadManifest,
+    DownloadResult,
+    FileChecksum,
+    default_datasets_dir,
+    download_hf,
+    download_kaggle,
+    download_url,
+    resolve_project_root,
+    safe_extract_archive,
+)
 from mnemos.data.loader import ByteWindowBatch, ByteWindowLoader, ShardCorpus
+from mnemos.data.parquet import (
+    DEFAULT_PARQUET_BATCH_SIZE,
+    DEFAULT_TEXT_COLUMNS,
+    ParquetByteIterableDataset,
+    ParquetRowGroupUnit,
+    discover_parquet_files,
+    iter_parquet_documents,
+    iter_parquet_rows,
+    iter_parquet_texts,
+    plan_row_groups,
+    resolve_text_column,
+)
 from mnemos.data.sharding import (
     INDEX_MAGIC,
     INDEX_VERSION,
@@ -16,18 +42,40 @@ from mnemos.data.sharding import (
 )
 
 __all__ = [
+    "DEFAULT_PARQUET_BATCH_SIZE",
+    "DEFAULT_TEXT_COLUMNS",
     "INDEX_MAGIC",
     "INDEX_VERSION",
     "XXHASH_AVAILABLE",
+    "ArchiveSecurityError",
     "ByteShardBuilder",
     "ByteWindowBatch",
     "ByteWindowLoader",
+    "CredentialsError",
+    "DownloadError",
+    "DownloadManifest",
+    "DownloadResult",
+    "FileChecksum",
+    "ParquetByteIterableDataset",
+    "ParquetRowGroupUnit",
     "RawDocument",
     "ShardBuildStats",
     "ShardCorpus",
     "ShardIndexHeader",
     "assign_split",
+    "default_datasets_dir",
+    "discover_parquet_files",
+    "download_hf",
+    "download_kaggle",
+    "download_url",
     "hash_document_bytes",
+    "iter_parquet_documents",
+    "iter_parquet_rows",
+    "iter_parquet_texts",
     "normalize_utf8_text",
+    "plan_row_groups",
     "read_shard_index",
+    "resolve_project_root",
+    "resolve_text_column",
+    "safe_extract_archive",
 ]

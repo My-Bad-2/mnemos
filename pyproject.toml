@@ -46,6 +46,9 @@ cpu = [
 
 data = [
     "datasets>=3.2",
+    "huggingface-hub>=0.26",
+    "pyarrow>=18.0",
+    "requests>=2.31",
     "zstandard>=0.23",
     "xxhash>=3.5",
 ]
@@ -72,6 +75,8 @@ mnemos-shard = "mnemos.cli.shard:main"        # Build u8 byte shards + provenanc
 mnemos-train = "mnemos.cli.train:main"        # Train Phase 1 models (+ optional --live-plot)
 mnemos-eval = "mnemos.cli.eval:main"          # Canonical held-out BPB evaluator
 mnemos-monitor = "mnemos.cli.monitor:main"    # Standalone live Matplotlib watcher for metrics.jsonl
+mnemos-download = "mnemos.cli.download:main"  # Dataset downloader (HF, Kaggle, direct URL)
+mnemos-generate = "mnemos.cli.generate:main"  # Autoregressive byte-level UTF-8 text generation
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mnemos"]

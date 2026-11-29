@@ -1,25 +1,56 @@
+"""
+Copyright [2026] [Yash Verma]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+"""
+
 from __future__ import annotations
 
 import json
 import math
 import os
 import shutil
+import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-from safetensors.torch import (
-    load_file as load_safetensors_torch,
-    save_file as save_safetensors_torch,
-)
+from safetensors.torch import save_file as save_safetensors_torch
 
 from mnemos.config import TrainConfig
 from mnemos.data.loader import ByteWindowLoader, ShardCorpus
-from mnemos.device import autocast_ctx, configure_backend, get_device, probe_device, seed_everything
+from mnemos.device import (
+    autocast_ctx,
+    capture_rng_state,
+    compile_step,
+    configure_backend,
+    get_device,
+    probe_device,
+    restore_rng_state,
+    seed_everything,
+)
+from mnemos.io.checkpoint import (
+    _move_state_tensors,
+    _prepare_safetensors_dict,
+    atomic_swap_dir,
+    deserialize_rng_state,
+    load_safetensors_to_device,
+    serialize_rng_state,
+)
 from mnemos.models.ngram import ByteBigram, ByteMLP
+from mnemos.runtime import ResourceScope
 from mnemos.train.eval import (
     MLP_MIN_REDUCTION_OVER_BIGRAM,
     Phase1GateReport,
@@ -29,7 +60,7 @@ from mnemos.train.eval import (
     evaluate_unigram_bpb,
 )
 from mnemos.train.logger import MetricRecord, MetricsLogger
-from mnemos.train.monitor import LiveTrainingMonitor
+from mnemos.train.monitor import DetachedMonitorProcess, LiveTrainingMonitor, has_gui_display
 
 if TYPE_CHECKING:
     from typing import Any
@@ -54,12 +85,16 @@ class Phase1TrainResult:
 def cosine_warmup_lr(
     step: int,
     *,
-    total_steps: int,
+    total_steps: int | None,
     warmup_steps: int,
     base_lr: float,
     min_lr_ratio: float = 0.1,
 ) -> float:
-    """Stateless linear-warmup + cosine-decay LR schedule (1-indexed `step`)."""
+    """Stateless linear-warmup + cosine-decay LR schedule (constant `base_lr` when `total_steps` is None)."""
+    if total_steps is None:
+        if warmup_steps > 0 and step <= warmup_steps:
+            return base_lr * (max(1, step) / warmup_steps)
+        return base_lr
     if total_steps <= 0:
         return base_lr
     clamped = max(1, min(step, total_steps))
@@ -75,6 +110,8 @@ def build_phase1_optimizer(
     model: ByteMLP,
     config: TrainConfig,
     device: torch.device,
+    *,
+    lr_tensor: torch.Tensor | None = None,
 ) -> torch.optim.AdamW:
     """Build AdamW with decoupled weight decay (2-D hidden/head weights only; fused on CUDA)."""
     decay_params: list[torch.nn.Parameter] = []
@@ -91,11 +128,14 @@ def build_phase1_optimizer(
         {"params": decay_params, "weight_decay": config.weight_decay},
         {"params": no_decay_params, "weight_decay": 0.0},
     ]
+    is_cuda = device.type == "cuda"
+    lr_arg: float | torch.Tensor = lr_tensor if (is_cuda and lr_tensor is not None) else config.lr
     return torch.optim.AdamW(
         param_groups,
-        lr=config.lr,
+        lr=lr_arg,
         betas=(config.beta1, config.beta2),
-        fused=(device.type == "cuda"),
+        fused=is_cuda,
+        capturable=is_cuda,
     )
 
 
@@ -110,44 +150,43 @@ def save_phase1_checkpoint(
     bytes_seen: int,
     wall_time_s: float,
 ) -> Path:
-    """Atomically save Phase 1 weights (`safetensors`), optimizer/loader/RNG state, and config."""
+    """Atomically save Phase 1 weights (`safetensors`), optimizer, loader, RNG, and config."""
     out_dir = Path(ckpt_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp.", dir=out_dir.parent))
+    try:
+        # 1. CPU-staged safetensors weights (works on CPU, CUDA, and TorchTPU)
+        state_tensors = _prepare_safetensors_dict(model.state_dict())
+        save_safetensors_torch(
+            state_tensors,
+            str(tmp_dir / "weights.safetensors"),
+            metadata={"step": str(step), "config_hash": config.config_hash()},
+        )
+        del state_tensors
 
-    # 1. Weights in safetensors (zero-pickle)
-    weights_tmp = out_dir / "weights.safetensors.tmp"
-    weights_final = out_dir / "weights.safetensors"
-    state_tensors = {k: v.detach().contiguous() for k, v in model.state_dict().items()}
-    save_safetensors_torch(
-        state_tensors,
-        str(weights_tmp),
-        metadata={"step": str(step), "config_hash": config.config_hash()},
-    )
-    os.replace(weights_tmp, weights_final)
+        # 2. Optimizer tensors (weights_only-safe) + pickle-free JSON metadata/loader/RNG
+        torch.save(optimizer.state_dict(), tmp_dir / "optim.pt")
+        state_payload = {
+            "schema_version": 2,
+            "step": step,
+            "bytes_seen": bytes_seen,
+            "wall_time_s": wall_time_s,
+            "config_hash": config.config_hash(),
+            "loader": loader.state_dict(),
+            "rng": serialize_rng_state(capture_rng_state()),
+        }
+        (tmp_dir / "state.json").write_text(
+            json.dumps(state_payload, allow_nan=False) + "\n", encoding="utf-8"
+        )
 
-    # 2. Optimizer, loader cursor/PCG64 state, and PyTorch RNG state
-    rng_payload: dict[str, Any] = {
-        "torch_cpu": torch.get_rng_state(),
-        "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
-    }
-    train_state = {
-        "step": step,
-        "bytes_seen": bytes_seen,
-        "wall_time_s": wall_time_s,
-        "config_hash": config.config_hash(),
-        "optimizer": optimizer.state_dict(),
-        "loader": loader.state_dict(),
-        "rng": rng_payload,
-    }
-    state_tmp = out_dir / "train_state.pt.tmp"
-    state_final = out_dir / "train_state.pt"
-    torch.save(train_state, state_tmp)
-    os.replace(state_tmp, state_final)
+        # 3. Canonical config JSON
+        (tmp_dir / "config.json").write_text(config.to_json() + "\n", encoding="utf-8")
 
-    # 3. Canonical config JSON
-    cfg_tmp = out_dir / "config.json.tmp"
-    cfg_tmp.write_text(config.to_json() + "\n", encoding="utf-8")
-    os.replace(cfg_tmp, out_dir / "config.json")
+        atomic_swap_dir(tmp_dir, out_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
     return out_dir
 
 
@@ -163,16 +202,47 @@ def load_phase1_checkpoint(
     """Restore exact model, optimizer, loader, and RNG state. Returns `(step, bytes_seen, wall_time_s)`."""
     in_dir = Path(ckpt_dir)
     weights_path = in_dir / "weights.safetensors"
-    state_path = in_dir / "train_state.pt"
+    state_json_path = in_dir / "state.json"
+    optim_path = in_dir / "optim.pt"
+    legacy_path = in_dir / "train_state.pt"
 
-    state = torch.load(state_path, map_location=device, weights_only=False)
+    map_loc = "cpu" if device.type == "tpu" else str(device)
+
+    if state_json_path.exists():
+        state = json.loads(state_json_path.read_text(encoding="utf-8"))
+        saved_hash = state.get("config_hash")
+        if saved_hash != config.config_hash():
+            msg = f"Checkpoint config_hash {saved_hash!r} != current {config.config_hash()!r}."
+            raise ValueError(msg)
+
+        model.load_state_dict(load_safetensors_to_device(weights_path, device))
+        try:
+            opt_state = torch.load(optim_path, map_location=map_loc, weights_only=True)
+        except RuntimeError:
+            opt_state = torch.load(optim_path, map_location=map_loc, weights_only=False)
+        if device.type == "tpu":
+            opt_state = _move_state_tensors(opt_state, device)
+        optimizer.load_state_dict(opt_state)
+        if device.type != "cuda":
+            for group in optimizer.param_groups:
+                if isinstance(group.get("lr"), torch.Tensor):
+                    group["lr"] = float(group["lr"].item())
+        loader.load_state_dict(state["loader"])
+        restore_rng_state(deserialize_rng_state(state["rng"]))
+        return int(state["step"]), int(state["bytes_seen"]), float(state.get("wall_time_s", 0.0))
+
+    # Read-only fallback for legacy v1 `train_state.pt` checkpoints
+    state = torch.load(legacy_path, map_location=map_loc, weights_only=False)
     saved_hash = state.get("config_hash")
     if saved_hash != config.config_hash():
         msg = f"Checkpoint config_hash {saved_hash!r} != current {config.config_hash()!r}."
         raise ValueError(msg)
 
-    model.load_state_dict(load_safetensors_torch(str(weights_path), device=str(device)))
-    optimizer.load_state_dict(state["optimizer"])
+    model.load_state_dict(load_safetensors_to_device(weights_path, device))
+    opt_state = state["optimizer"]
+    if device.type == "tpu":
+        opt_state = _move_state_tensors(opt_state, device)
+    optimizer.load_state_dict(opt_state)
     loader.load_state_dict(state["loader"])
 
     rng = state["rng"]
@@ -183,9 +253,17 @@ def load_phase1_checkpoint(
     return int(state["step"]), int(state["bytes_seen"]), float(state.get("wall_time_s", 0.0))
 
 
-def _prune_step_checkpoints(ckpt_root: Path, keep_last: int) -> None:
-    step_dirs = sorted(p for p in ckpt_root.glob("step_*") if p.is_dir())
-    for old_dir in step_dirs[:-keep_last]:
+def _step_dir_sort_key(path: Path) -> tuple[int, str]:
+    suffix = path.name.removeprefix("step_")
+    return (int(suffix) if suffix.isdigit() else 0, path.name)
+
+
+def _prune_step_checkpoints(ckpt_root: Path, keep_last: int | None) -> None:
+    if keep_last is None or keep_last < 0:
+        return
+    step_dirs = sorted((p for p in ckpt_root.glob("step_*") if p.is_dir()), key=_step_dir_sort_key)
+    to_remove = step_dirs[:-keep_last] if keep_last > 0 else step_dirs
+    for old_dir in to_remove:
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
@@ -201,6 +279,8 @@ def train_phase1(
     val_max_bytes: int | None = None,
 ) -> Phase1TrainResult:
     """Run the end-to-end Phase 1 (`mnemos-p1-ngram-1m`) pipeline: Bigram + ByteMLP + Gate."""
+    if max_steps is not None and max_steps < 0:
+        raise ValueError(f"max_steps must be non-negative when specified, got {max_steps}.")
     cfg = config or TrainConfig()
     out_dir = Path(output_dir)
     ckpt_root = out_dir / "checkpoints"
@@ -210,155 +290,344 @@ def train_phase1(
     dev = get_device(device)
     spec = probe_device(dev)
     configure_backend(spec)
-    seed_everything(cfg.seed)
+    seed_everything(cfg.seed, deterministic=cfg.deterministic)
     use_amp = dev.type in {"cuda", "tpu"}
 
-    train_corpus = ShardCorpus(shard_dir, split="train")
-    val_corpus = ShardCorpus(shard_dir, split=val_split)
+    refs: dict[str, Any] = {}
+    with ResourceScope(device=dev, install_signals=True) as scope:
+        train_corpus = ShardCorpus(shard_dir, split="train")
+        scope.register(train_corpus.close)
+        val_corpus = ShardCorpus(shard_dir, split=val_split)
+        scope.register(val_corpus.close)
 
-    # 1. Model A: ByteBigram (fit once or reuse on resume)
-    bigram_path = out_dir / "bigram.safetensors"
-    if bigram_path.exists():
-        bigram = ByteBigram.load(bigram_path)
-    else:
-        bigram = ByteBigram(
-            vocab_size=cfg.model.vocab_size,
-            smoothing=cfg.model.bigram_smoothing,
-        ).fit_corpus(train_corpus)
-        bigram.save(bigram_path)
+        # 1. Model A: ByteBigram (fit once or reuse on resume)
+        bigram_path = out_dir / "bigram.safetensors"
+        if bigram_path.exists():
+            bigram = ByteBigram.load(bigram_path)
+        else:
+            bigram = ByteBigram(
+                vocab_size=cfg.model.vocab_size,
+                smoothing=cfg.model.bigram_smoothing,
+            ).fit_corpus(train_corpus)
+            bigram.save(bigram_path)
 
-    uni_res = evaluate_unigram_bpb(val_corpus)
-    big_res = evaluate_bigram_bpb(bigram, val_corpus)
-    target_bpb = big_res.bpb * (1.0 - MLP_MIN_REDUCTION_OVER_BIGRAM)
+        uni_res = evaluate_unigram_bpb(val_corpus)
+        big_res = evaluate_bigram_bpb(bigram, val_corpus)
+        target_bpb = big_res.bpb * (1.0 - MLP_MIN_REDUCTION_OVER_BIGRAM)
 
-    # 2. Model B: ByteMLP + AdamW + resumable memmap loader
-    raw_model = ByteMLP(cfg.model).to(dev)
-    optimizer = build_phase1_optimizer(raw_model, cfg, dev)
-    loader = ByteWindowLoader(
-        train_corpus,
-        batch_size=cfg.batch_size,
-        context_len=cfg.context_len,
-        shuffle=True,
-        seed=cfg.seed,
-        device=dev,
-    )
-
-    start_step = 0
-    bytes_seen = 0
-    wall_offset_s = 0.0
-    if resume_from is not None:
-        start_step, bytes_seen, wall_offset_s = load_phase1_checkpoint(
-            resume_from,
-            model=raw_model,
-            optimizer=optimizer,
-            loader=loader,
-            config=cfg,
+        # 2. Model B: ByteMLP + AdamW + resumable memmap loader
+        raw_model = ByteMLP(cfg.model).to(dev)
+        lr_t: torch.Tensor | None = (
+            torch.tensor(cfg.lr, device=dev, dtype=torch.float32) if dev.type == "cuda" else None
+        )
+        optimizer = build_phase1_optimizer(raw_model, cfg, dev, lr_tensor=lr_t)
+        loader = ByteWindowLoader(
+            train_corpus,
+            batch_size=cfg.batch_size,
+            context_len=cfg.context_len,
+            shuffle=True,
+            seed=cfg.seed,
             device=dev,
+            window_chunk_len=cfg.window_chunk_len,
+            prefetch_batches=(2 if dev.type == "cuda" else 0),
+        )
+        scope.register(loader.close)
+        refs["model"] = raw_model
+        refs["optimizer"] = optimizer
+        refs["loader"] = loader
+
+        start_step = 0
+        bytes_seen = 0
+        wall_offset_s = 0.0
+        if resume_from is not None:
+            start_step, bytes_seen, wall_offset_s = load_phase1_checkpoint(
+                resume_from,
+                model=raw_model,
+                optimizer=optimizer,
+                loader=loader,
+                config=cfg,
+                device=dev,
+            )
+            if lr_t is not None:
+                for group in optimizer.param_groups:
+                    group["lr"] = lr_t
+
+        effective_total_bytes: int | None = (
+            cfg.total_bytes
+            if cfg.total_bytes is not None
+            else (
+                max(1, round(train_corpus.total_bytes * cfg.epochs))
+                if cfg.epochs is not None
+                else None
+            )
+        )
+        byte_steps = (
+            math.ceil(effective_total_bytes / cfg.target_bytes_per_step)
+            if effective_total_bytes is not None
+            else None
+        )
+        cap_steps = max_steps if max_steps is not None else cfg.max_steps
+        if byte_steps is not None and cap_steps is not None:
+            end_step: int | None = min(byte_steps, cap_steps)
+        else:
+            end_step = byte_steps if byte_steps is not None else cap_steps
+
+        total_steps = end_step
+        warmup_steps = int(total_steps * cfg.warmup_frac) if total_steps is not None else 0
+
+        use_cuda_graph = (
+            dev.type == "cuda"
+            and cfg.compile_model
+            and not cfg.deterministic
+            and (end_step is None or end_step > start_step)
         )
 
-    exec_model: torch.nn.Module = (
-        torch.compile(raw_model, fullgraph=True, dynamic=False) if cfg.compile_model else raw_model
-    )
+        def _forward_and_loss(
+            context: torch.Tensor, target: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            out = raw_model.compute_loss(context, target, z_loss_weight=cfg.z_loss_weight)
+            return out.total_loss, out.ce_loss, out.z_loss, out.bpb
 
-    total_steps = cfg.total_steps
-    warmup_steps = cfg.warmup_steps
-    end_step = min(total_steps, max_steps) if max_steps is not None else total_steps
+        def _forward_and_loss_u8(
+            raw_u8: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            if cfg.window_chunk_len > 1:
+                windows = (
+                    raw_u8.unfold(1, cfg.context_len + 1, 1)
+                    .reshape(cfg.batch_size, cfg.context_len + 1)
+                    .to(torch.long)
+                )
+            else:
+                windows = raw_u8.to(torch.long)
+            out = raw_model.compute_loss(
+                windows[:, : cfg.context_len],
+                windows[:, cfg.context_len],
+                z_loss_weight=cfg.z_loss_weight,
+            )
+            return out.total_loss, out.ce_loss, out.z_loss, out.bpb
 
-    metrics_path = out_dir / "metrics.jsonl"
-    curve_png = out_dir / "training_curve.png" if cfg.monitor.save_png else None
-    best_val_bpb = float("inf")
-    last_train_bpb = float("nan")
+        loss_step_fn = compile_step(
+            _forward_and_loss_u8 if use_cuda_graph else _forward_and_loss,
+            spec,
+            enable=cfg.compile_model,
+            fullgraph=True,
+            dynamic=False,
+        )
+        refs["loss_step_fn"] = loss_step_fn
 
-    with (
-        MetricsLogger(metrics_path, wall_time_offset_s=wall_offset_s) as logger,
-        LiveTrainingMonitor(
-            cfg.monitor,
+        metrics_path = out_dir / "metrics.jsonl"
+        curve_png = out_dir / "training_curve.png" if cfg.monitor.save_png else None
+        best_val_bpb = float("inf")
+        last_train_bpb = float("nan")
+
+        interactive_gui = bool(cfg.monitor.enabled and has_gui_display())
+        local_monitor_cfg = (
+            cfg.monitor.model_copy(update={"enabled": False}) if interactive_gui else cfg.monitor
+        )
+
+        logger = MetricsLogger(metrics_path, wall_time_offset_s=wall_offset_s)
+        scope.register(logger.close)
+        monitor = LiveTrainingMonitor(
+            local_monitor_cfg,
             run_name=cfg.run_name,
-            total_bytes=cfg.total_bytes,
+            total_bytes=effective_total_bytes,
             total_steps=total_steps,
             output_png=curve_png,
-        ) as monitor,
-    ):
-        baseline_rec = logger.log_baselines(
-            unigram_bpb=uni_res.bpb,
-            bigram_bpb=big_res.bpb,
-            target_bpb=target_bpb,
-            split=val_split,
-            step=start_step,
-            bytes_seen=bytes_seen,
         )
-        monitor.record(baseline_rec)
+        scope.register(monitor.close)
 
-        raw_model.train()
-        for step in range(start_step + 1, end_step + 1):
-            t_step = time.perf_counter()
-            lr = cosine_warmup_lr(
-                step,
+        if interactive_gui:
+            detached_gui = DetachedMonitorProcess(
+                metrics_path,
+                run_name=cfg.run_name,
+                total_bytes=effective_total_bytes,
                 total_steps=total_steps,
-                warmup_steps=warmup_steps,
-                base_lr=cfg.lr,
-                min_lr_ratio=cfg.min_lr_ratio,
+                poll_interval=cfg.monitor.min_refresh_sec,
+                max_points=cfg.monitor.max_points,
             )
-            for group in optimizer.param_groups:
-                group["lr"] = lr
+            scope.register(detached_gui.close)
 
-            batch = loader.next_batch()
-            assert batch is not None
+        cuda_graph: torch.cuda.CUDAGraph | None = None
+        static_raw_u8: torch.Tensor | None = None
+        graph_ce: torch.Tensor | None = None
+        graph_zl: torch.Tensor | None = None
+        graph_bpb: torch.Tensor | None = None
+        graph_gn: torch.Tensor | None = None
 
-            optimizer.zero_grad(set_to_none=True)
-            amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
-            with amp_ctx:
-                loss_out = exec_model.compute_loss(  # type: ignore[operator]
-                    batch.context,
-                    batch.target,
-                    z_loss_weight=cfg.z_loss_weight,
-                )
-            loss_out.total_loss.backward()
-            grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip).item()
+        try:
+            baseline_rec = logger.log_baselines(
+                unigram_bpb=uni_res.bpb,
+                bigram_bpb=big_res.bpb,
+                target_bpb=target_bpb,
+                split=val_split,
+                step=start_step,
+                bytes_seen=bytes_seen,
             )
-            optimizer.step()
+            monitor.record(baseline_rec)
 
-            bytes_seen += batch.num_bytes
-            step_elapsed = max(time.perf_counter() - t_step, 1e-9)
-            last_train_bpb = float(loss_out.bpb.item())
+            raw_model.train()
+            params = list(raw_model.parameters())
 
-            if step == start_step + 1 or step % cfg.log_every_steps == 0 or step == end_step:
-                rec = logger.log_train(
-                    step=step,
-                    bytes_seen=bytes_seen,
-                    train_bpb=last_train_bpb,
-                    ce_loss=float(loss_out.ce_loss.item()),
-                    z_loss=float(loss_out.z_loss.item()),
-                    lr=lr,
-                    grad_norm=grad_norm,
-                    bytes_per_sec=batch.num_bytes / step_elapsed,
-                    step_ms=step_elapsed * 1e3,
-                )
-                monitor.record(rec)
+            if use_cuda_graph:
+                static_raw_u8 = torch.zeros(loader.raw_batch_shape, device=dev, dtype=torch.uint8)
+                saved_params = [p.detach().clone() for p in params]
+                saved_opt_tensors = {
+                    pid: {k: v.clone() for k, v in st.items() if isinstance(v, torch.Tensor)}
+                    for pid, st in optimizer.state.items()
+                }
 
-            if step % cfg.eval_every_steps == 0 and step < end_step:
-                val_res = evaluate_mlp_bpb(
-                    raw_model,
-                    val_corpus,
-                    batch_size=max(cfg.batch_size, 1024),
-                    device=dev,
-                    max_bytes=val_max_bytes,
-                    use_autocast=use_amp,
+                # Warm up compiled forward and optimizer state on a side stream so
+                # AccumulateGrad and CUDAGraph share identical stream affinity.
+                capture_stream = torch.cuda.Stream(device=dev)
+                capture_stream.wait_stream(torch.cuda.current_stream(dev))
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(3):
+                        optimizer.zero_grad(set_to_none=False)
+                        amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
+                        with amp_ctx:
+                            tot, _ce, _zl, _bpb = loss_step_fn(static_raw_u8)
+                        tot.backward()
+                        torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+                        optimizer.step()
+                torch.cuda.current_stream(dev).wait_stream(capture_stream)
+                torch.cuda.synchronize(dev)
+
+                with torch.no_grad():
+                    for p, saved_p in zip(params, saved_params, strict=True):
+                        p.copy_(saved_p)
+                    for pid, st in optimizer.state.items():
+                        prev = saved_opt_tensors.get(pid)
+                        for k, v in st.items():
+                            if isinstance(v, torch.Tensor):
+                                if prev is not None and k in prev:
+                                    v.copy_(prev[k])
+                                else:
+                                    v.zero_()
+                del saved_params, saved_opt_tensors
+
+                cuda_graph = torch.cuda.CUDAGraph()
+                optimizer.zero_grad(set_to_none=False)
+                with torch.cuda.graph(cuda_graph, stream=capture_stream):
+                    amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
+                    with amp_ctx:
+                        tot, graph_ce, graph_zl, graph_bpb = loss_step_fn(static_raw_u8)
+                    tot.backward()
+                    graph_gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=False)
+                torch.cuda.current_stream(dev).wait_stream(capture_stream)
+                torch.cuda.synchronize(dev)
+                refs["cuda_graph"] = cuda_graph
+                refs["static_raw_u8"] = static_raw_u8
+
+            interval_t0 = time.perf_counter()
+            interval_bytes = 0
+            interval_steps = 0
+
+            step = start_step
+            while end_step is None or step < end_step:
+                step += 1
+                scope.raise_if_stopped()
+
+                lr = cosine_warmup_lr(
+                    step,
+                    total_steps=total_steps,
+                    warmup_steps=warmup_steps,
+                    base_lr=cfg.lr,
+                    min_lr_ratio=cfg.min_lr_ratio,
                 )
-                eval_rec = logger.log_eval(
-                    step=step,
-                    bytes_seen=bytes_seen,
-                    val_bpb=val_res.bpb,
-                    ce_loss=val_res.ce_nats,
-                    split=val_split,
-                    bytes_per_sec=val_res.bytes_per_sec,
-                )
-                monitor.record(eval_rec)
-                if val_res.bpb < best_val_bpb:
-                    best_val_bpb = val_res.bpb
+                if lr_t is not None:
+                    lr_t.fill_(lr)
+                else:
+                    for group in optimizer.param_groups:
+                        group["lr"] = lr
+
+                if cuda_graph is not None and static_raw_u8 is not None:
+                    acquired = loader.acquire_raw_u8()
+                    assert acquired is not None
+                    raw_u8_host, batch_bytes, slot_idx = acquired
+                    try:
+                        static_raw_u8.copy_(raw_u8_host, non_blocking=True)
+                    finally:
+                        loader.release_raw_slot(slot_idx, record_cuda_event=True)
+                    cuda_graph.replay()
+                    assert graph_ce is not None
+                    assert graph_zl is not None
+                    assert graph_bpb is not None
+                    assert graph_gn is not None
+                    ce_loss, z_loss, bpb_t, grad_norm_t = graph_ce, graph_zl, graph_bpb, graph_gn
+                else:
+                    batch = loader.next_batch()
+                    assert batch is not None
+                    batch_bytes = batch.num_bytes
+                    optimizer.zero_grad(set_to_none=True)
+                    amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
+                    with amp_ctx:
+                        total_loss, ce_loss, z_loss, bpb_t = loss_step_fn(batch.context, batch.target)
+                    total_loss.backward()
+                    grad_norm_t = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
+                    optimizer.step()
+
+                bytes_seen += batch_bytes
+                interval_bytes += batch_bytes
+                interval_steps += 1
+
+                is_last_step = end_step is not None and step == end_step
+                if step == start_step + 1 or step % cfg.log_every_steps == 0 or is_last_step:
+                    now = time.perf_counter()
+                    elapsed = max(now - interval_t0, 1e-9)
+                    last_train_bpb = float(bpb_t.item())
+                    rec = logger.log_train(
+                        step=step,
+                        bytes_seen=bytes_seen,
+                        train_bpb=last_train_bpb,
+                        ce_loss=float(ce_loss.item()),
+                        z_loss=float(z_loss.item()),
+                        lr=lr,
+                        grad_norm=float(grad_norm_t.item()),
+                        bytes_per_sec=interval_bytes / elapsed,
+                        step_ms=(elapsed / max(1, interval_steps)) * 1e3,
+                    )
+                    monitor.record(rec)
+                    interval_t0 = now
+                    interval_bytes = 0
+                    interval_steps = 0
+
+                if step % cfg.eval_every_steps == 0 and (end_step is None or step < end_step):
+                    val_res = evaluate_mlp_bpb(
+                        raw_model,
+                        val_corpus,
+                        batch_size=max(cfg.batch_size, 1024),
+                        device=dev,
+                        max_bytes=val_max_bytes,
+                        use_autocast=use_amp,
+                    )
+                    raw_model.train()
+                    eval_rec = logger.log_eval(
+                        step=step,
+                        bytes_seen=bytes_seen,
+                        val_bpb=val_res.bpb,
+                        ce_loss=val_res.ce_nats,
+                        split=val_split,
+                        bytes_per_sec=val_res.bytes_per_sec,
+                    )
+                    monitor.record(eval_rec)
+                    if val_res.bpb < best_val_bpb:
+                        best_val_bpb = val_res.bpb
+                        save_phase1_checkpoint(
+                            ckpt_root / "best",
+                            model=raw_model,
+                            optimizer=optimizer,
+                            loader=loader,
+                            config=cfg,
+                            step=step,
+                            bytes_seen=bytes_seen,
+                            wall_time_s=logger.elapsed_s,
+                        )
+
+                if step % cfg.checkpoint_every_steps == 0 and (end_step is None or step < end_step):
                     save_phase1_checkpoint(
-                        ckpt_root / "best",
+                        ckpt_root / f"step_{step:07d}",
                         model=raw_model,
                         optimizer=optimizer,
                         loader=loader,
@@ -367,65 +636,65 @@ def train_phase1(
                         bytes_seen=bytes_seen,
                         wall_time_s=logger.elapsed_s,
                     )
+                    _prune_step_checkpoints(ckpt_root, cfg.keep_last_checkpoints)
 
-            if step % cfg.checkpoint_every_steps == 0 and step < end_step:
-                save_phase1_checkpoint(
-                    ckpt_root / f"step_{step:07d}",
-                    model=raw_model,
-                    optimizer=optimizer,
-                    loader=loader,
-                    config=cfg,
-                    step=step,
-                    bytes_seen=bytes_seen,
-                    wall_time_s=logger.elapsed_s,
-                )
-                _prune_step_checkpoints(ckpt_root, cfg.keep_last_checkpoints)
-
-        # 3. Final checkpoint & canonical full-split Phase 1 gate report
-        final_ckpt = save_phase1_checkpoint(
-            ckpt_root / "final",
-            model=raw_model,
-            optimizer=optimizer,
-            loader=loader,
-            config=cfg,
-            step=end_step,
-            bytes_seen=bytes_seen,
-            wall_time_s=logger.elapsed_s,
-        )
-        gate_report = evaluate_phase1_gate(
-            bigram,
-            raw_model,
-            val_corpus,
-            batch_size=max(cfg.batch_size, 1024),
-            device=dev,
-            use_autocast=use_amp,
-        )
-        final_eval_rec = logger.log_eval(
-            step=end_step,
-            bytes_seen=bytes_seen,
-            val_bpb=gate_report.mlp_bpb,
-            ce_loss=gate_report.mlp_bpb * math.log(2.0),
-            split=val_split,
-        )
-        monitor.record(final_eval_rec)
-        logger.log_record(
-            MetricRecord(
-                event="gate",
-                step=end_step,
+            scope.raise_if_stopped()
+            completed_step = step
+            final_ckpt = save_phase1_checkpoint(
+                ckpt_root / "final",
+                model=raw_model,
+                optimizer=optimizer,
+                loader=loader,
+                config=cfg,
+                step=completed_step,
                 bytes_seen=bytes_seen,
                 wall_time_s=logger.elapsed_s,
-                val_bpb=gate_report.mlp_bpb,
-                unigram_bpb=gate_report.unigram_bpb,
-                bigram_bpb=gate_report.bigram_bpb,
-                target_bpb=target_bpb,
-                split=val_split,
-                extra={"passed": gate_report.passed},
             )
-        )
+            gate_report = evaluate_phase1_gate(
+                bigram,
+                raw_model,
+                val_corpus,
+                batch_size=max(cfg.batch_size, 1024),
+                device=dev,
+                use_autocast=use_amp,
+            )
+            final_eval_rec = logger.log_eval(
+                step=completed_step,
+                bytes_seen=bytes_seen,
+                val_bpb=gate_report.mlp_bpb,
+                ce_loss=gate_report.mlp_bpb * math.log(2.0),
+                split=val_split,
+            )
+            monitor.record(final_eval_rec)
+            logger.log_record(
+                MetricRecord(
+                    event="gate",
+                    step=completed_step,
+                    bytes_seen=bytes_seen,
+                    wall_time_s=logger.elapsed_s,
+                    val_bpb=gate_report.mlp_bpb,
+                    unigram_bpb=gate_report.unigram_bpb,
+                    bigram_bpb=gate_report.bigram_bpb,
+                    target_bpb=target_bpb,
+                    split=val_split,
+                    extra={"passed": gate_report.passed},
+                )
+            )
+        finally:
+            refs.clear()
+            if cuda_graph is not None:
+                with suppress(Exception):
+                    cuda_graph.reset()
+            del cuda_graph, static_raw_u8, graph_ce, graph_zl, graph_bpb, graph_gn
+            del raw_model, optimizer, loader, loss_step_fn
 
     report_tmp = out_dir / "gate_report.json.tmp"
-    report_tmp.write_text(json.dumps(gate_report.to_dict(), indent=2) + "\n", encoding="utf-8")
-    os.replace(report_tmp, out_dir / "gate_report.json")
+    try:
+        report_tmp.write_text(json.dumps(gate_report.to_dict(), indent=2) + "\n", encoding="utf-8")
+        os.replace(report_tmp, out_dir / "gate_report.json")
+    except BaseException:
+        report_tmp.unlink(missing_ok=True)
+        raise
 
     return Phase1TrainResult(
         gate_report=gate_report,
@@ -433,7 +702,7 @@ def train_phase1(
         bigram_path=bigram_path,
         metrics_path=metrics_path,
         curve_png=curve_png,
-        steps_completed=end_step,
+        steps_completed=completed_step,
         bytes_seen=bytes_seen,
         last_train_bpb=last_train_bpb,
     )

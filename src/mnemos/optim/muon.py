@@ -1,5 +1,5 @@
 """
-Copyright [2026] [Yash Verms]
+Copyright [2026] [Yash Verma]
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -10,8 +10,8 @@ Copyright [2026] [Yash Verms]
    distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
+   limitations under the License.
 """
-
 
 from __future__ import annotations
 
@@ -107,7 +107,10 @@ class MnemosOptim:
         if self.split.adam_no_decay_params:
             adam_groups.append({"params": self.split.adam_no_decay_params, "weight_decay": 0.0})
 
-        use_fused = bool(adam_groups and all(p.is_cuda for g in adam_groups for p in g["params"]))
+        use_fused = bool(
+            adam_groups
+            and all(p.is_cuda and p.is_floating_point() for g in adam_groups for p in g["params"])
+        )
         self.adamw: AdamW | None = (
             AdamW(
                 adam_groups,
@@ -127,8 +130,14 @@ class MnemosOptim:
             self.adamw.zero_grad(set_to_none=set_to_none)
 
     def clip_gradients(self, max_norm: float | None = None) -> Tensor:
+        if not self.all_params:
+            return torch.zeros(())
         limit = self.cfg.grad_clip_norm if max_norm is None else max_norm
-        return torch.nn.utils.clip_grad_norm_(self.all_params, max_norm=limit)
+        if limit < 0.0:
+            raise ValueError(f"max_norm must be non-negative, got {limit}.")
+        # limit == 0.0 disables clipping while still reporting the global grad norm
+        effective_limit = float("inf") if limit == 0.0 else limit
+        return torch.nn.utils.clip_grad_norm_(self.all_params, max_norm=effective_limit)
 
     def set_lr(self, lr: float) -> None:
         if self.muon is not None:
@@ -151,10 +160,16 @@ class MnemosOptim:
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        if self.muon is not None and state.get("muon") is not None:
-            self.muon.load_state_dict(state["muon"])
-        if self.adamw is not None and state.get("adamw") is not None:
-            self.adamw.load_state_dict(state["adamw"])
+        muon_state = state.get("muon")
+        adamw_state = state.get("adamw")
+        if (self.muon is not None) != (muon_state is not None):
+            raise ValueError("Optimizer state mismatch for 'muon' parameter group.")
+        if (self.adamw is not None) != (adamw_state is not None):
+            raise ValueError("Optimizer state mismatch for 'adamw' parameter group.")
+        if self.muon is not None and muon_state is not None:
+            self.muon.load_state_dict(muon_state)
+        if self.adamw is not None and adamw_state is not None:
+            self.adamw.load_state_dict(adamw_state)
 
 
 def build_optimizer(model: nn.Module, cfg: OptimConfig) -> MnemosOptim:
@@ -173,9 +188,14 @@ def wsd_lr_multiplier(
     """Warmup-Stable-Decay (or Warmup-Cosine when decay_steps == total_steps - warmup_steps)."""
     if total_steps <= 0:
         raise ValueError(f"total_steps must be positive, got {total_steps}.")
-
     if step < 0:
         raise ValueError(f"step must be non-negative, got {step}.")
+    if warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be non-negative, got {warmup_steps}.")
+    if decay_steps < 0:
+        raise ValueError(f"decay_steps must be non-negative, got {decay_steps}.")
+    if not (0.0 <= min_ratio <= 1.0):
+        raise ValueError(f"min_ratio must be in [0, 1], got {min_ratio}.")
 
     if warmup_steps > 0 and step < warmup_steps:
         return (step + 1) / warmup_steps

@@ -1,5 +1,5 @@
 """
-Copyright [2026] [Yash Verms]
+Copyright [2026] [Yash Verma]
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -10,19 +10,20 @@ Copyright [2026] [Yash Verms]
    distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
+   limitations under the License.
 """
 
 from __future__ import annotations
 
-from array import array
-from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
 import struct
-from typing import TYPE_CHECKING, BinaryIO
 import unicodedata
+from array import array
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, BinaryIO
 
 import numpy as np
 
@@ -31,6 +32,7 @@ from mnemos.config import DataBucket, LicenseClass, ShardManifestEntry
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from io import BufferedWriter
+    from types import TracebackType
     from typing import Literal
 
     SplitName = Literal["train", "val", "test"]
@@ -49,6 +51,7 @@ INDEX_VERSION: int = 1
 _INDEX_HEADER_STRUCT = struct.Struct("<8sIIQQ")
 _WRITE_BUFFER_BYTES: int = 1 << 20  # 1 MiB buffered I/O
 _SPLIT_SCALE: int = 10_000
+_VALID_SPLITS: frozenset[str] = frozenset({"train", "val", "test"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +66,7 @@ class RawDocument:
     date: str
     bucket: DataBucket
     split: SplitName | None = None
+
 
 @dataclass(frozen=True, slots=True)
 class ShardIndexHeader:
@@ -92,7 +96,8 @@ class ShardBuildStats:
 def normalize_utf8_text(text: str) -> bytes:
     """Canonicalize line endings, strip NUL bytes, apply Unicode NFC, and encode to UTF-8.
 
-    NFC ensures canonical byte representations for Latin-script diacritics without altering whitespace or indentation.
+    NFC ensures canonical byte representations for Latin-script diacritics without altering
+    whitespace or indentation.
     """
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
     if not cleaned:
@@ -119,7 +124,9 @@ def hash_document_bytes(data: bytes) -> tuple[int, str]:
 def assign_split(digest_int: int, *, val_frac: float = 0.02, test_frac: float = 0.02) -> SplitName:
     """Deterministic, order-independent content-addressed split assignment."""
     if val_frac < 0.0 or test_frac < 0.0 or (val_frac + test_frac) >= 1.0:
-        raise ValueError(f"Expected val_frac >= 0, test_frac >= 0, val+test < 1; got {val_frac}, {test_frac}.")
+        raise ValueError(
+            f"Expected val_frac >= 0, test_frac >= 0, val+test < 1; got {val_frac}, {test_frac}."
+        )
 
     slot = digest_int % _SPLIT_SCALE
     test_cutoff = round(test_frac * _SPLIT_SCALE)
@@ -129,6 +136,19 @@ def assign_split(digest_int: int, *, val_frac: float = 0.02, test_frac: float = 
     if slot < val_cutoff:
         return "val"
     return "train"
+
+
+def close_memmap(arr: np.ndarray | None) -> None:
+    """Close the underlying mmap descriptor of a NumPy memmap array if present."""
+    if arr is None:
+        return
+    mm = getattr(arr, "_mmap", None)
+    if mm is not None and not getattr(mm, "closed", True):
+        try:
+            mm.close()
+        except Exception:
+            pass
+
 
 def read_shard_index(
     idx_path: Path,
@@ -149,13 +169,17 @@ def read_shard_index(
 
     magic, version, flags, num_docs, total_bytes = _INDEX_HEADER_STRUCT.unpack(raw_header)
     if magic != INDEX_MAGIC:
-        raise ValueError(f"Corrupt shard index {idx_path}: bad magic {magic!r} (expected {INDEX_MAGIC!r}).")
+        raise ValueError(
+            f"Corrupt shard index {idx_path}: bad magic {magic!r} (expected {INDEX_MAGIC!r})."
+        )
     if version != INDEX_VERSION:
         raise ValueError(f"Unsupported shard index version {version} in {idx_path}.")
 
     expected_size = _INDEX_HEADER_STRUCT.size + (num_docs + 1) * 8
     if file_size != expected_size:
-        raise ValueError(f"Corrupt shard index {idx_path}: size {file_size} != expected {expected_size}.")
+        raise ValueError(
+            f"Corrupt shard index {idx_path}: size {file_size} != expected {expected_size}."
+        )
 
     offsets = np.memmap(
         idx_path,
@@ -164,19 +188,32 @@ def read_shard_index(
         offset=_INDEX_HEADER_STRUCT.size,
         shape=(num_docs + 1,),
     )
+    try:
+        if int(offsets[0]) != 0 or int(offsets[-1]) != total_bytes:
+            raise ValueError(
+                f"Corrupt shard index {idx_path}: boundary mismatch ({offsets[0]}..{offsets[-1]} vs {total_bytes})."
+            )
+        if num_docs > 0 and not bool(np.all(offsets[:-1] <= offsets[1:])):
+            raise ValueError(f"Corrupt shard index {idx_path}: non-monotonic document offsets.")
 
-    if int(offsets[0]) != 0 or int(offsets[-1]) != total_bytes:
-        raise ValueError(f"Corrupt shard index {idx_path}: boundary mismatch ({offsets[0]}..{offsets[-1]} vs {total_bytes}).")
+        if verify_bin:
+            bin_path = idx_path.with_suffix(".bin")
+            if not bin_path.exists():
+                raise FileNotFoundError(f"Missing paired shard data file: {bin_path}.")
+            bin_size = bin_path.stat().st_size
+            if bin_size != total_bytes:
+                raise ValueError(
+                    f"Shard byte-length mismatch: {bin_path} has {bin_size} bytes, index says {total_bytes}."
+                )
+    except BaseException:
+        close_memmap(offsets)
+        raise
 
-    if verify_bin:
-        bin_path = idx_path.with_suffix(".bin")
-        if not bin_path.exists():
-            raise FileNotFoundError(f"Missing paired shard data file: {bin_path}.")
-        bin_size = bin_path.stat().st_size
-        if bin_size != total_bytes:
-            raise ValueError(f"Shard byte-length mismatch: {bin_path} has {bin_size} bytes, index says {total_bytes}.")
+    return (
+        ShardIndexHeader(version=version, flags=flags, num_docs=num_docs, total_bytes=total_bytes),
+        offsets,
+    )
 
-    return ShardIndexHeader(version=version, flags=flags, num_docs=num_docs, total_bytes=total_bytes), offsets
 
 class _SplitShardWriter:
     """Buffered, atomic shard writer for a single dataset split (`train` / `val` / `test`)."""
@@ -193,7 +230,7 @@ class _SplitShardWriter:
         "_split",
     )
 
-    def __init__(self, output_dir: Path, split: SplitName, max_shard_bytes: int) -> None:
+    def __init__(self, output_dir: Path, split: SplitName, max_shard_bytes: int | None = None) -> None:
         self._output_dir = output_dir
         self._split: SplitName = split
         self._max_shard_bytes = max_shard_bytes
@@ -238,10 +275,14 @@ class _SplitShardWriter:
             self._byte_offset,
         )
         offset_bytes = np.asarray(self._offsets, dtype="<u8").tobytes()
-        with tmp_idx.open("wb", buffering=_WRITE_BUFFER_BYTES) as idx_fh:
-            idx_fh.write(header)
-            idx_fh.write(offset_bytes)
-        os.replace(tmp_idx, final_idx)
+        try:
+            with tmp_idx.open("wb", buffering=_WRITE_BUFFER_BYTES) as idx_fh:
+                idx_fh.write(header)
+                idx_fh.write(offset_bytes)
+            os.replace(tmp_idx, final_idx)
+        except BaseException:
+            tmp_idx.unlink(missing_ok=True)
+            raise
 
         self._bin_fh = None
         self._bin_tmp_path = None
@@ -249,9 +290,12 @@ class _SplitShardWriter:
         self._shards_completed += 1
 
     def write(self, payload: bytes) -> tuple[int, int]:
-        """Append `payload` bytes, rolling over shards if needed. Returns `(shard_id, byte_offset)`."""
-        if self._bin_fh is not None and self._byte_offset > 0 and (
-            self._byte_offset + len(payload) > self._max_shard_bytes
+        """Append `payload` bytes, rolling over shards if `max_shard_bytes` is exceeded."""
+        if (
+            self._max_shard_bytes is not None
+            and self._bin_fh is not None
+            and self._byte_offset > 0
+            and (self._byte_offset + len(payload) > self._max_shard_bytes)
         ):
             self._close_current_shard()
 
@@ -269,6 +313,21 @@ class _SplitShardWriter:
         if self._bin_fh is not None:
             self._close_current_shard()
 
+    def abort(self) -> None:
+        """Close open handle and delete any uncommitted `.tmp` files for this split."""
+        if self._bin_fh is not None:
+            try:
+                self._bin_fh.close()
+            except Exception:
+                pass
+            self._bin_fh = None
+        if self._bin_tmp_path is not None:
+            self._bin_tmp_path.unlink(missing_ok=True)
+            self._bin_tmp_path = None
+        stem = f"{self._split}_{self._shard_id:05d}"
+        (self._output_dir / f"{stem}.idx.tmp").unlink(missing_ok=True)
+
+
 class ByteShardBuilder:
     """Streaming, globally deduplicated uint8 byte-shard builder with JSONL provenance manifest."""
 
@@ -276,15 +335,25 @@ class ByteShardBuilder:
         self,
         output_dir: Path | str,
         *,
-        max_shard_bytes: int = 64 * 1024 * 1024,
-        min_doc_bytes: int = 16,
+        max_shard_bytes: int | None = None,
+        min_doc_bytes: int = 1,
         val_frac: float = 0.02,
         test_frac: float = 0.02,
+        max_docs: int | None = None,
+        max_bytes: int | None = None,
     ) -> None:
-        if max_shard_bytes <= 0:
-            raise ValueError(f"max_shard_bytes must be positive, got {max_shard_bytes}.")
+        if max_shard_bytes is not None and max_shard_bytes <= 0:
+            raise ValueError(f"max_shard_bytes must be positive when set, got {max_shard_bytes}.")
         if min_doc_bytes < 1:
             raise ValueError(f"min_doc_bytes must be >= 1, got {min_doc_bytes}.")
+        if max_docs is not None and max_docs < 0:
+            raise ValueError(f"max_docs must be non-negative when set, got {max_docs}.")
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError(f"max_bytes must be non-negative when set, got {max_bytes}.")
+        if val_frac < 0.0 or test_frac < 0.0 or (val_frac + test_frac) >= 1.0:
+            raise ValueError(
+                f"Expected val_frac >= 0, test_frac >= 0, val+test < 1; got {val_frac}, {test_frac}."
+            )
 
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -292,6 +361,8 @@ class ByteShardBuilder:
         self.min_doc_bytes = min_doc_bytes
         self.val_frac = val_frac
         self.test_frac = test_frac
+        self.max_docs = max_docs
+        self.max_bytes = max_bytes
 
         self._writers: dict[SplitName, _SplitShardWriter] = {
             "train": _SplitShardWriter(self.output_dir, "train", max_shard_bytes),
@@ -300,7 +371,9 @@ class ByteShardBuilder:
         }
         self._seen_hashes: set[int] = set()
         self._manifest_tmp = self.output_dir / "manifest.jsonl.tmp"
-        self._manifest_fh = self._manifest_tmp.open("w", encoding="utf-8", buffering=_WRITE_BUFFER_BYTES)
+        self._manifest_fh = self._manifest_tmp.open(
+            "w", encoding="utf-8", buffering=_WRITE_BUFFER_BYTES
+        )
 
         self._docs_seen = 0
         self._docs_written = 0
@@ -311,32 +384,49 @@ class ByteShardBuilder:
         self._split_bytes: dict[str, int] = {"train": 0, "val": 0, "test": 0}
         self._bucket_bytes: dict[str, int] = {b.value: 0 for b in DataBucket}
         self._finalized = False
+        self._aborted = False
+
+    @property
+    def limit_reached(self) -> bool:
+        """Return True when configured `max_docs` or `max_bytes` cap has been reached."""
+        if self.max_docs is not None and self._docs_written >= self.max_docs:
+            return True
+        return self.max_bytes is not None and self._total_bytes >= self.max_bytes
 
     def add_document(self, doc: RawDocument) -> ShardManifestEntry | None:
         """Normalize, deduplicate across all splits, write to shard, and log provenance."""
         if self._finalized:
-            raise RuntimeError("Cannot add documents after ByteShardBuilder.finalize() has been called.")
+            raise RuntimeError(
+                "Cannot add documents after ByteShardBuilder.finalize() has been called."
+            )
+        if self._aborted:
+            raise RuntimeError("Cannot add documents after ByteShardBuilder.abort() has been called.")
+        if self.max_docs is not None and self._docs_written >= self.max_docs:
+            return None
 
         self._docs_seen += 1
         raw_bytes = normalize_utf8_text(doc.text)
         if len(raw_bytes) < self.min_doc_bytes:
             self._docs_skipped_short += 1
             return None
+        if self.max_bytes is not None and (self._total_bytes + len(raw_bytes) > self.max_bytes):
+            return None
 
         digest_int, digest_hex = hash_document_bytes(raw_bytes)
         if digest_int in self._seen_hashes:
             self._docs_deduped += 1
             return None
-        self._seen_hashes.add(digest_int)
 
         split: SplitName = (
             doc.split
             if doc.split is not None
             else assign_split(digest_int, val_frac=self.val_frac, test_frac=self.test_frac)
         )
-        shard_id, byte_offset = self._writers[split].write(raw_bytes)
+        if split not in _VALID_SPLITS:
+            raise ValueError(f"Unsupported split '{split}'. Expected one of {sorted(_VALID_SPLITS)}.")
 
-        entry = ShardManifestEntry(
+        # Validate provenance fields before mutating shard files
+        candidate_entry = ShardManifestEntry(
             doc_id=doc.doc_id,
             source=doc.source,
             license=doc.license,
@@ -346,8 +436,14 @@ class ByteShardBuilder:
             split=split,
             num_bytes=len(raw_bytes),
             xxhash64=digest_hex,
-            shard_id=shard_id,
-            byte_offset=byte_offset,
+            shard_id=0,
+            byte_offset=0,
+        )
+
+        self._seen_hashes.add(digest_int)
+        shard_id, byte_offset = self._writers[split].write(raw_bytes)
+        entry = candidate_entry.model_copy(
+            update={"shard_id": shard_id, "byte_offset": byte_offset}
         )
         self._manifest_fh.write(entry.to_jsonl() + "\n")
 
@@ -362,8 +458,12 @@ class ByteShardBuilder:
         """Stream an iterable of `RawDocument` objects. Returns count of documents written."""
         written = 0
         for doc in docs:
+            if self.limit_reached:
+                break
             if self.add_document(doc) is not None:
                 written += 1
+            if self.limit_reached:
+                break
         return written
 
     def finalize(self) -> ShardBuildStats:
@@ -371,6 +471,8 @@ class ByteShardBuilder:
         if self._finalized:
             msg = "ByteShardBuilder.finalize() has already been called."
             raise RuntimeError(msg)
+        if self._aborted:
+            raise RuntimeError("Cannot finalize after ByteShardBuilder.abort() has been called.")
         self._finalized = True
 
         for writer in self._writers.values():
@@ -409,6 +511,40 @@ class ByteShardBuilder:
             "bucket_bytes": stats.bucket_bytes,
             "shard_counts": stats.shard_counts,
         }
-        meta_tmp.write_text(json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(meta_tmp, self.output_dir / "dataset_meta.json")
+        try:
+            meta_tmp.write_text(json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(meta_tmp, self.output_dir / "dataset_meta.json")
+        except BaseException:
+            meta_tmp.unlink(missing_ok=True)
+            raise
         return stats
+
+    def abort(self) -> None:
+        """Close open handles and remove uncommitted `.tmp` artifacts on interruption/failure."""
+        if self._aborted or self._finalized:
+            return
+        self._aborted = True
+        for writer in self._writers.values():
+            writer.abort()
+        if not self._manifest_fh.closed:
+            try:
+                self._manifest_fh.close()
+            except Exception:
+                pass
+        self._manifest_tmp.unlink(missing_ok=True)
+        (self.output_dir / "dataset_meta.json.tmp").unlink(missing_ok=True)
+
+    def close(self) -> None:
+        if not self._finalized:
+            self.abort()
+
+    def __enter__(self) -> ByteShardBuilder:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()

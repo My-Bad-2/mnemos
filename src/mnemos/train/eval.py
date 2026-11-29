@@ -1,3 +1,18 @@
+"""
+Copyright [2026] [Yash Verma]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+"""
+
 from __future__ import annotations
 
 import time
@@ -101,9 +116,12 @@ def evaluate_mlp_bpb(
 ) -> EvalResult:
     """Compute exact byte-weighted BPB for `ByteMLP` over `corpus` (handles uneven tail batches).
 
-    Accumulates summed cross-entropy in `float64` to eliminate mean-of-means bias and restores
-    `model.training` cleanly on exit.
+    Accumulates summed cross-entropy on-device (single host sync at exit) and restores
+    `model.training` cleanly.
     """
+    if max_bytes is not None and max_bytes < 1:
+        raise ValueError(f"max_bytes must be >= 1 when specified, got {max_bytes}.")
+
     dev = torch.device(device)
     amp_spec = probe_device(dev) if use_autocast else None
     was_training = model.training
@@ -119,7 +137,8 @@ def evaluate_mlp_bpb(
         device=dev,
     )
 
-    total_nats = 0.0
+    acc_dtype = torch.float32 if dev.type == "tpu" else torch.float64
+    total_nats_t = torch.zeros((), device=dev, dtype=acc_dtype)
     total_bytes = 0
     t0 = time.perf_counter()
     try:
@@ -140,8 +159,8 @@ def evaluate_mlp_bpb(
             with ctx:
                 logits = model(context)
             logits_f32 = logits.float() if logits.dtype != torch.float32 else logits
-            batch_nats = F.cross_entropy(logits_f32, target, reduction="sum")
-            total_nats += float(batch_nats.item())
+            batch_nats = F.cross_entropy(logits_f32, target.to(torch.long), reduction="sum")
+            total_nats_t = total_nats_t + batch_nats.to(acc_dtype)
             total_bytes += count
 
             if max_bytes is not None and total_bytes >= max_bytes:
@@ -152,6 +171,7 @@ def evaluate_mlp_bpb(
     if total_bytes == 0:
         raise ValueError(f"Evaluated 0 bytes on split '{corpus.split}'.")
 
+    total_nats = float(total_nats_t.item())
     elapsed = max(time.perf_counter() - t0, 1e-9)
     ce_nats = total_nats / total_bytes
     bpb = ce_nats / LN2
@@ -188,8 +208,8 @@ def evaluate_phase1_gate(
         use_autocast=use_autocast,
     )
 
-    bigram_red = (uni.bpb - big.bpb) / uni.bpb
-    mlp_red = (big.bpb - mlp_res.bpb) / big.bpb
+    bigram_red = ((uni.bpb - big.bpb) / uni.bpb) if uni.bpb > 0.0 else 0.0
+    mlp_red = ((big.bpb - mlp_res.bpb) / big.bpb) if big.bpb > 0.0 else 0.0
     return Phase1GateReport(
         split=corpus.split,
         num_bytes=mlp_res.num_bytes,

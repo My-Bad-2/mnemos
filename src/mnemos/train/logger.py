@@ -1,6 +1,22 @@
+"""
+Copyright [2026] [Yash Verma]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+"""
+
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -14,8 +30,31 @@ if TYPE_CHECKING:
     MetricEvent = Literal["train", "eval", "baseline", "gate"]
 
 
+def _json_safe_value(value: Any) -> Any:
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0.0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe_value(v) for v in value]
+    return value
+
+
 def _opt_float(value: Any) -> float | None:
-    return None if value is None else float(value)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value == "NaN":
+            return float("nan")
+        if value in ("Infinity", "Inf"):
+            return float("inf")
+        if value in ("-Infinity", "-Inf"):
+            return float("-inf")
+    return float(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,19 +80,20 @@ class MetricRecord:
     extra: dict[str, float | int | str | bool] | None = None
 
     def to_json(self) -> str:
-        """Serialize to compact single-line JSON, omitting unset `None` fields."""
-        payload = {k: v for k, v in asdict(self).items() if v is not None}
-        return json.dumps(payload, separators=(",", ":"))
+        """Serialize to strict RFC-8259 compact JSON, preserving non-finite spikes as tokens."""
+        payload = {k: _json_safe_value(v) for k, v in asdict(self).items() if v is not None}
+        return json.dumps(payload, separators=(",", ":"), allow_nan=False)
 
     @classmethod
     def from_json(cls, line: str) -> MetricRecord:
         """Parse a single JSONL line into a `MetricRecord`."""
         raw: dict[str, Any] = json.loads(line)
+        wall_val = _opt_float(raw["wall_time_s"])
         return cls(
             event=raw["event"],
             step=int(raw["step"]),
             bytes_seen=int(raw["bytes_seen"]),
-            wall_time_s=float(raw["wall_time_s"]),
+            wall_time_s=0.0 if wall_val is None else wall_val,
             train_bpb=_opt_float(raw.get("train_bpb")),
             val_bpb=_opt_float(raw.get("val_bpb")),
             ce_loss=_opt_float(raw.get("ce_loss")),
@@ -88,10 +128,16 @@ class MetricsLogger:
         return self._path
 
     @property
+    def is_closed(self) -> bool:
+        return self._fh.closed
+
+    @property
     def elapsed_s(self) -> float:
         return self._wall_offset_s + (time.perf_counter() - self._start_time)
 
     def log_record(self, record: MetricRecord) -> MetricRecord:
+        if self._fh.closed:
+            raise ValueError("Cannot write to closed MetricsLogger.")
         self._fh.write(record.to_json() + "\n")
         return record
 
@@ -172,8 +218,10 @@ class MetricsLogger:
 
     def close(self) -> None:
         if not self._fh.closed:
-            self._fh.flush()
-            self._fh.close()
+            try:
+                self._fh.flush()
+            finally:
+                self._fh.close()
 
     def __enter__(self) -> MetricsLogger:
         return self
@@ -188,48 +236,105 @@ class MetricsLogger:
 
 
 class JsonlMetricTailer:
-    """Incremental byte-offset JSON reader that safely skips incomplete trailing writes."""
+    """Incremental byte-offset JSONL reader resilient to rotation, partial writes, and bad lines."""
 
-    __slots__ = ("_offset", "_path")
+    __slots__ = (
+        "_dropping_overlong",
+        "_inode",
+        "_max_line_bytes",
+        "_max_read_bytes",
+        "_offset",
+        "_path",
+        "_pending",
+        "_skipped_lines",
+    )
 
-    def __init__(self, path: Path | str) -> None:
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        max_read_bytes: int = 4 * 1024 * 1024,
+        max_line_bytes: int | None = None,
+    ) -> None:
+        if max_read_bytes <= 0:
+            raise ValueError(f"max_read_bytes must be positive, got {max_read_bytes}.")
+        if max_line_bytes is not None and max_line_bytes <= 0:
+            raise ValueError(f"max_line_bytes must be positive when set, got {max_line_bytes}.")
         self._path = Path(path)
+        self._max_read_bytes = max_read_bytes
+        self._max_line_bytes = max_line_bytes
         self._offset = 0
+        self._inode: tuple[int, int] | None = None
+        self._pending = bytearray()
+        self._dropping_overlong = False
+        self._skipped_lines = 0
 
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def skipped_lines(self) -> int:
+        return self._skipped_lines
 
     def poll(self) -> list[MetricRecord]:
         """Read and parse all newly appended complete lines since the last poll."""
         if not self._path.exists():
             return []
 
-        file_size = self._path.stat().st_size
-        if file_size < self._offset:
-            # File was truncated or replaced by a new run
+        stat = self._path.stat()
+        inode = (stat.st_dev, stat.st_ino)
+        file_size = stat.st_size
+        if self._inode != inode or file_size < self._offset:
+            # File was created, rotated, or truncated by a new run
             self._offset = 0
-        if file_size == self._offset:
+            self._inode = inode
+            self._pending.clear()
+            self._dropping_overlong = False
+        if file_size <= self._offset:
             return []
 
         records: list[MetricRecord] = []
         with self._path.open("rb") as fh:
             fh.seek(self._offset)
-            chunk = fh.read()
+            while self._offset < file_size:
+                chunk = fh.read(self._max_read_bytes)
+                if not chunk:
+                    break
+                self._offset += len(chunk)
 
-        if not chunk:
-            return []
+                if self._dropping_overlong:
+                    first_nl = chunk.find(b"\n")
+                    if first_nl == -1:
+                        continue
+                    self._dropping_overlong = False
+                    chunk = chunk[first_nl + 1 :]
+                    if not chunk:
+                        continue
 
-        last_nl = chunk.rfind(b"\n")
-        if last_nl == -1:
-            # Incomplete line still being flushed by writer; wait for next poll
-            return []
+                self._pending.extend(chunk)
 
-        complete = chunk[: last_nl + 1]
-        self._offset += len(complete)
+                last_nl = self._pending.rfind(b"\n")
+                if last_nl == -1:
+                    if self._max_line_bytes is not None and len(self._pending) > self._max_line_bytes:
+                        self._pending.clear()
+                        self._dropping_overlong = True
+                        self._skipped_lines += 1
+                    continue
 
-        for raw_line in complete.splitlines():
-            stripped = raw_line.strip()
-            if stripped:
-                records.append(MetricRecord.from_json(stripped.decode("utf-8")))
+                complete = bytes(self._pending[: last_nl + 1])
+                del self._pending[: last_nl + 1]
+
+                for raw_line in complete.splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    if self._max_line_bytes is not None and len(raw_line) > self._max_line_bytes:
+                        self._skipped_lines += 1
+                        continue
+                    try:
+                        records.append(MetricRecord.from_json(stripped.decode("utf-8")))
+                    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                        self._skipped_lines += 1
+
         return records

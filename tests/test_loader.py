@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -150,3 +151,66 @@ def test_window_loader_guards_short_corpus_and_mismatched_state(tmp_path: Path) 
     bad_state["split"] = "val"
     with pytest.raises(ValueError, match="split"):
         loader.load_state_dict(bad_state)
+
+
+@pytest.mark.bpb
+def test_window_loader_chunk_unfold_and_prefetch_exact_parity_and_cleanup(tmp_path: Path) -> None:
+    shard_dir, _ = _build_tiny_multishard_corpus(tmp_path, max_shard_bytes=48)
+    with ShardCorpus(shard_dir, split="train") as corpus:
+        sync_loader = ByteWindowLoader(
+            corpus,
+            batch_size=32,
+            context_len=8,
+            shuffle=True,
+            seed=77,
+            window_chunk_len=16,
+            prefetch_batches=0,
+        )
+        prefetch_loader = ByteWindowLoader(
+            corpus,
+            batch_size=32,
+            context_len=8,
+            shuffle=True,
+            seed=77,
+            window_chunk_len=16,
+            prefetch_batches=2,
+        )
+        try:
+            for _ in range(4):
+                b_sync = sync_loader.next_batch()
+                b_pre = prefetch_loader.next_batch()
+                assert b_sync is not None
+                assert b_pre is not None
+                assert b_sync.context.shape == (32, 8)
+                assert b_pre.context.shape == (32, 8)
+                # Consecutive rows within a chunk are 1-byte shifts: ctx[1, :-1] == ctx[0, 1:]
+                assert torch.equal(b_pre.context[1, :-1], b_pre.context[0, 1:])
+                assert int(b_pre.target[0].item()) == int(b_pre.context[1, -1].item())
+                assert torch.equal(b_sync.context, b_pre.context)
+                assert torch.equal(b_sync.target, b_pre.target)
+
+            # Checkpoint/resume mid-prefetch must yield bit-identical next batches
+            saved = prefetch_loader.state_dict()
+            assert saved["window_chunk_len"] == 16
+            expected_next = prefetch_loader.next_batch()
+
+            with ByteWindowLoader(
+                corpus,
+                batch_size=32,
+                context_len=8,
+                shuffle=True,
+                seed=999,
+                window_chunk_len=16,
+                prefetch_batches=2,
+            ) as resumed:
+                resumed.load_state_dict(saved)
+                got_next = resumed.next_batch()
+                assert expected_next is not None
+                assert got_next is not None
+                assert torch.equal(got_next.context, expected_next.context)
+                assert torch.equal(got_next.target, expected_next.target)
+        finally:
+            sync_loader.close()
+            prefetch_loader.close()
+
+        assert not any(t.name == "mnemos-prefetch" and t.is_alive() for t in threading.enumerate())

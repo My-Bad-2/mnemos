@@ -202,11 +202,16 @@ def test_monitor_config_validation_and_defaults() -> None:
     assert cfg.enabled is False
     assert cfg.save_png is True
     assert cfg.min_refresh_sec == 0.25
+    assert cfg.max_points is None
+
+    bounded = MonitorConfig(max_points=50, png_dpi=800)
+    assert bounded.max_points == 50
+    assert bounded.png_dpi == 800
 
     with pytest.raises(ValidationError):
         MonitorConfig(ema_alpha=0.0)
     with pytest.raises(ValidationError):
-        MonitorConfig(max_points=50)
+        MonitorConfig(max_points=0)
     with pytest.raises(ValidationError):
         MonitorConfig(figsize=(-10.0, 6.0))
 
@@ -216,8 +221,16 @@ def test_train_config_consistency_hash_and_json_roundtrip() -> None:
     cfg = TrainConfig()
     assert cfg.window_bytes == 9
     assert cfg.target_bytes_per_step == 256
-    assert cfg.total_steps == 195_313
-    assert cfg.warmup_steps == int(195_313 * 0.05)
+    assert cfg.total_bytes is None
+    assert cfg.epochs is None
+    assert cfg.max_steps is None
+    assert cfg.keep_last_checkpoints is None
+    assert cfg.total_steps is None
+    assert cfg.warmup_steps == 0
+
+    bounded = TrainConfig(total_bytes=50_000_000)
+    assert bounded.total_steps == 195_313
+    assert bounded.warmup_steps == int(195_313 * 0.05)
 
     restored = TrainConfig.from_json(cfg.to_json())
     assert restored == cfg

@@ -1,5 +1,5 @@
 """
-Copyright [2026] [Yash Verms]
+Copyright [2026] [Yash Verma]
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -10,6 +10,7 @@ Copyright [2026] [Yash Verms]
    distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
+   limitations under the License.
 """
 
 from __future__ import annotations
@@ -56,7 +57,11 @@ def build_utf8_role_lut() -> Tensor:
 
 def utf8_roles(byte_ids: Tensor, *, lut: Tensor | None = None) -> Tensor:
     """Map raw byte/control IDs in [0, 259] to their UTF8Role via a single O(1) table gather."""
-    table = lut if lut is not None else build_utf8_role_lut().to(device=byte_ids.device)
+    table = (
+        lut.to(device=byte_ids.device)
+        if lut is not None
+        else build_utf8_role_lut().to(device=byte_ids.device)
+    )
     return table[byte_ids.to(torch.long)]
 
 
@@ -79,6 +84,8 @@ class Linear(nn.Module):
             raise ValueError(f"Features must be positive, got ({in_features}, {out_features}).")
         if residual_depth is not None and residual_depth <= 0:
             raise ValueError(f"residual_depth must be positive, got ({residual_depth}).")
+        if init_std <= 0.0:
+            raise ValueError(f"init_std must be positive, got {init_std}.")
 
         self.in_features = in_features
         self.out_features = out_features
@@ -103,6 +110,12 @@ class Linear(nn.Module):
         if self.bias is not None:
             nn.init.zeros_(self.bias)
 
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bias={self.bias is not None}, use_muon={self.use_muon}"
+        )
+
     def forward(self, x: Tensor) -> Tensor:
         return F.linear(x, self.weight, self.bias)
 
@@ -110,8 +123,8 @@ class Linear(nn.Module):
 class ByteEmbedding(nn.Module):
     """Byte Embedding: byte table + UTF-8 role + runtime source-tag & mode channel.
 
-    All embeddings live on AdamW. `source_table` and `mode_table` start at zero so provenance channels begin as exact
-    no-ops while receiving full gradients immediately.
+    All embeddings live on AdamW. `source_table` and `mode_table` start at zero so provenance
+    channels begin as exact no-ops while receiving full gradients immediately.
     """
 
     utf8_role_lut: Tensor
@@ -122,6 +135,10 @@ class ByteEmbedding(nn.Module):
         super().__init__()
         if d_model <= 0:
             raise ValueError(f"d_model must be positive, got ({d_model}).")
+        if vocab_size <= 0 or vocab_size > VOCAB_SIZE:
+            raise ValueError(f"vocab_size must be in [1, {VOCAB_SIZE}], got {vocab_size}.")
+        if init_std <= 0.0:
+            raise ValueError(f"init_std must be positive, got {init_std}.")
 
         self.d_model = d_model
         self.vocab_size = vocab_size
@@ -141,6 +158,9 @@ class ByteEmbedding(nn.Module):
         # Zero-init provenance & mode offsets so step-0 representation matches pure byte+role
         nn.init.zeros_(self.source_table.weight)
         nn.init.zeros_(self.mode_table.weight)
+
+    def extra_repr(self) -> str:
+        return f"vocab_size={self.vocab_size}, d_model={self.d_model}"
 
     def forward(
         self,
@@ -163,5 +183,17 @@ class ByteEmbedding(nn.Module):
                 )
             out = out + self.source_table(source_tags.to(torch.long))
 
-        mode_vec = self.mode_table.weight[mode]
+        if isinstance(mode, (int, ModeFlag)):
+            mode_vec = self.mode_table.weight[int(ModeFlag(mode))]
+        else:
+            mode_t = mode.to(device=byte_ids.device, dtype=torch.long)
+            if mode_t.ndim == 0:
+                mode_vec = self.mode_table(mode_t)
+            elif mode_t.ndim == 1 and mode_t.shape[0] == byte_ids.shape[0]:
+                mode_vec = self.mode_table(mode_t).unsqueeze(1)
+            else:
+                raise ValueError(
+                    f"Expected scalar or ({byte_ids.shape[0]},) mode tensor, got {tuple(mode_t.shape)}."
+                )
+
         return out + mode_vec
