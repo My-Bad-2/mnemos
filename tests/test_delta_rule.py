@@ -172,3 +172,91 @@ def test_delta_rule_double_precision_gradcheck(mode: str) -> None:
         )
 
     assert torch.autograd.gradcheck(fn, (q, k, v, a, e, w, s0), eps=1e-6, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.eng
+def test_scalar_ae_chunkwise_wy_parity_and_f64_gradcheck() -> None:
+    torch.manual_seed(11)
+    b, h, t, d = 2, 3, 25, 8
+    q = F.normalize(torch.randn(b, h, t, d, dtype=torch.float32), dim=-1)
+    k = F.normalize(torch.randn(b, h, t, d, dtype=torch.float32), dim=-1)
+    v = torch.randn(b, h, t, d, dtype=torch.float32)
+    a = torch.empty(b, h, t, 1, dtype=torch.float32).uniform_(0.5, 0.99)
+    e = torch.empty(b, h, t, 1, dtype=torch.float32).uniform_(0.05, 1.9)
+    w = torch.empty(b, h, t, d, dtype=torch.float32).uniform_(0.05, 0.95)
+    s0 = torch.randn(b, h, d, d, dtype=torch.float32) * 0.1
+    reset = torch.zeros((b, t), dtype=torch.bool)
+    reset[0, 11] = True
+    reset[1, 19] = True
+
+    o_ref, s_ref = delta_rule_recurrent(q, k, v, a, e, w, initial_state=s0, reset_mask=reset)
+    o_wy, s_wy = delta_rule_chunkwise(
+        q, k, v, a, e, w, initial_state=s0, reset_mask=reset, chunk_size=8
+    )
+    assert (o_wy - o_ref).abs().max().item() < 1e-5
+    assert (s_wy - s_ref).abs().max().item() < 1e-5
+
+    o_nr_ref, s_nr_ref = delta_rule_recurrent(q, k, v, a, e, w, initial_state=s0)
+    o_nr_wy, s_nr_wy = delta_rule_chunkwise(q, k, v, a, e, w, initial_state=s0, chunk_size=8)
+    assert (o_nr_wy - o_nr_ref).abs().max().item() < 1e-5
+    assert (s_nr_wy - s_nr_ref).abs().max().item() < 1e-5
+
+    # f64 exact gradcheck for scalar WY with initial_state and reset_mask
+    qf = F.normalize(torch.randn(1, 2, 7, 4, dtype=torch.float64), dim=-1).requires_grad_(True)
+    kf = F.normalize(torch.randn(1, 2, 7, 4, dtype=torch.float64), dim=-1).requires_grad_(True)
+    vf = torch.randn(1, 2, 7, 4, dtype=torch.float64, requires_grad=True)
+    af = torch.empty(1, 2, 7, 1, dtype=torch.float64).uniform_(0.5, 0.99).requires_grad_(True)
+    ef = torch.empty(1, 2, 7, 1, dtype=torch.float64).uniform_(0.05, 1.9).requires_grad_(True)
+    wf = torch.empty(1, 2, 7, 4, dtype=torch.float64).uniform_(0.05, 0.95).requires_grad_(True)
+    sf = (torch.randn(1, 2, 4, 4, dtype=torch.float64) * 0.1).requires_grad_(True)
+    rf = torch.zeros((1, 7), dtype=torch.bool)
+    rf[0, 4] = True
+
+    def wy_fn(
+        q_: torch.Tensor,
+        k_: torch.Tensor,
+        v_: torch.Tensor,
+        a_: torch.Tensor,
+        e_: torch.Tensor,
+        w_: torch.Tensor,
+        s0_: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return delta_rule_chunkwise(
+            q_, k_, v_, a_, e_, w_, initial_state=s0_, reset_mask=rf, chunk_size=4
+        )
+
+    assert torch.autograd.gradcheck(wy_fn, (qf, kf, vf, af, ef, wf, sf), eps=1e-6, atol=1e-6)
+
+
+@pytest.mark.eng
+def test_scalar_ae_cuda_fla_and_varlen_parity() -> None:
+    from mnemos.ops.delta_rule import is_fla_available, prepare_fla_varlen
+
+    if not torch.cuda.is_available() or not is_fla_available():
+        pytest.skip("CUDA + fla-core required for FLA parity test")
+
+    dev = torch.device("cuda")
+    torch.manual_seed(21)
+    b, h, t, d = 2, 4, 128, 32
+    q = F.normalize(torch.randn(b, h, t, d, device=dev, dtype=torch.bfloat16), dim=-1).requires_grad_(True)
+    k = F.normalize(torch.randn(b, h, t, d, device=dev, dtype=torch.bfloat16), dim=-1).requires_grad_(True)
+    v = torch.randn(b, h, t, d, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    a = torch.empty(b, h, t, 1, device=dev, dtype=torch.bfloat16).uniform_(0.5, 0.99).requires_grad_(True)
+    e = torch.empty(b, h, t, 1, device=dev, dtype=torch.bfloat16).uniform_(0.2, 1.8).requires_grad_(True)
+    w = torch.empty(b, h, t, d, device=dev, dtype=torch.bfloat16).uniform_(0.1, 0.9).requires_grad_(True)
+    reset = torch.zeros((b, t), device=dev, dtype=torch.bool)
+    reset[0, 45] = True
+    reset[1, 80] = True
+
+    with torch.no_grad():
+        o_ref, s_ref = delta_rule_recurrent(
+            q.float(), k.float(), v.float(), a.float(), e.float(), w.float(), reset_mask=reset
+        )
+    meta = prepare_fla_varlen(reset)
+    o_fla, s_fla = delta_rule_chunkwise(
+        q, k, v, a, e, w, reset_mask=reset, chunk_size=64, fla_varlen=meta, output_final_state=True
+    )
+    assert ((o_fla.float() - o_ref).norm() / o_ref.norm().clamp_min(1e-6)).item() < 2e-2
+    assert ((s_fla.float() - s_ref).norm() / s_ref.norm().clamp_min(1e-6)).item() < 2e-2
+    (o_fla.float().sum() + 0.1 * s_fla.float().sum()).backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in (q, k, v, a, e, w))

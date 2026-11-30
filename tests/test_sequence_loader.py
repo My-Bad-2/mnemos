@@ -51,9 +51,9 @@ def _build_multidoc_shards(tmp_path: Path) -> tuple[Path, list[bytes]]:
 def test_phase2_configs_exact_plan_parameter_counts_and_guards() -> None:
     m_cfg = Phase2ModelConfig()
     assert m_cfg.expected_embed_params == 6_393_984
-    assert m_cfg.expected_block_params == 2_366_220
-    assert m_cfg.expected_non_embed_params == 19_029_984
-    assert m_cfg.expected_total_params == 25_423_968
+    assert m_cfg.expected_block_params == 2_075_160
+    assert m_cfg.expected_non_embed_params == 16_701_504
+    assert m_cfg.expected_total_params == 23_095_488
 
     t_cfg = Phase2TrainConfig()
     assert t_cfg.total_bytes is None

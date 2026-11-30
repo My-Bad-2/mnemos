@@ -31,9 +31,10 @@ if TYPE_CHECKING:
 class Phase2ModelConfig(BaseModel):
     """Architecture config for Phase 2 (`mnemos-p2-mixer-25m`): 8-layer pure fast-weight stack.
 
+    With `scalar_gates=True` (Gated DeltaNet per-head scalar decay/erase + per-channel write):
     - Embeddings (byte + UTF-8 role + 4 hashed n-gram tables): 6,393,984 params
-    - 8 * Fast-Weight Mixer + SwiGLU blocks + final RMSNorm/head: 19,029,984 params
-    - Base Total = 25,423,968 params (+ 10 * d_model provenance/mode rows)
+    - 8 * Fast-Weight Mixer + SwiGLU blocks + final RMSNorm/head: 16,701,504 params
+    - Base Total = 23,095,488 params (+ 10 * d_model provenance/mode rows)
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
@@ -45,6 +46,7 @@ class Phase2ModelConfig(BaseModel):
     head_dim: int = Field(default=64, ge=8)
     conv_kernel: int = Field(default=4, ge=1)
     chunk_size: int = Field(default=64, ge=8)
+    scalar_gates: bool = True
     ffn_hidden: int = Field(default=1024, ge=16)
     ngram_orders: tuple[int, ...] = (3, 4, 5, 6)
     ngram_buckets: int = Field(default=4096, ge=64)
@@ -85,7 +87,8 @@ class Phase2ModelConfig(BaseModel):
         """Exact parameter count of one Fast-Weight Mixer + SwiGLU pre-norm block."""
         d = self.d_model
         qkv_and_conv = d * (3 * d) + (3 * d) * self.conv_kernel
-        gates = 3 * (d * d + d) + 2 * self.n_heads
+        gate_out = (2 * self.n_heads + d) if self.scalar_gates else (3 * d)
+        gates = d * gate_out + gate_out + 2 * self.n_heads
         out_and_norm = d * d + d * d + d
         swiglu = d * (2 * self.ffn_hidden) + self.ffn_hidden * d
         block_norms = 2 * d

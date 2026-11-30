@@ -72,15 +72,16 @@ def test_canonical_phase2_json_config_matches_25m_plan_spec() -> None:
     cfg = Phase2TrainConfig.from_json(cfg_path.read_text(encoding="utf-8"))
 
     assert cfg.run_name == "mnemos-p2-mixer-25m"
-    assert cfg.total_bytes == 500_000_000
+    assert cfg.total_bytes is None
+    assert cfg.max_steps is None
     assert cfg.seq_len == 1024
     assert cfg.batch_size == 64
     assert cfg.bytes_per_step == 65_536
-    assert cfg.model.expected_non_embed_params == 19_029_984
+    assert cfg.model.expected_non_embed_params == 16_701_504
 
     model = MnemosMixerLM(cfg.model)
-    assert model.non_embed_parameters == 19_029_984
-    assert 35e6 <= model.flops_per_byte() <= 42e6
+    assert model.non_embed_parameters == 16_701_504
+    assert 30e6 <= model.flops_per_byte() <= 42e6
 
 
 @pytest.mark.bpb

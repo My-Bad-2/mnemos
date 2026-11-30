@@ -25,11 +25,194 @@ from torch import Tensor, nn
 
 from mnemos.nn import Linear
 from mnemos.nn.ffn import SwiGLU
-from mnemos.ops import RMSNorm, delta_rule
+from mnemos.ops.delta_rule import delta_rule
+from mnemos.ops.norms import RMSNorm, rms_norm
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mnemos.config import Phase2ModelConfig
-    from mnemos.ops.delta_rule import DeltaRuleMode
+    from mnemos.ops.delta_rule import DeltaRuleMode, FlaVarlenMeta
+
+_COMPILED_BLOCK_PRE_CACHE: dict[
+    tuple[bool, int, int, int, float], Callable[..., tuple[Tensor, ...]]
+] = {}
+_COMPILED_BLOCK_POST_CACHE: dict[tuple[int, int, float], Callable[..., Tensor]] = {}
+
+
+def _block_pre_core(
+    x: Tensor,
+    norm1_w: Tensor,
+    qkv_w: Tensor,
+    conv_w: Tensor,
+    gate_w: Tensor,
+    gate_b: Tensor,
+    reset_mask: Tensor | None,
+    *,
+    n_heads: int,
+    head_dim: int,
+    conv_kernel: int,
+    eps: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    bsz, seq_len, d_model = x.shape
+    norm1_x = rms_norm(x, norm1_w, eps)
+    qkv = F.linear(norm1_x, qkv_w)
+
+    channels = 3 * d_model
+    k_pad = conv_kernel - 1
+    qkv_t = qkv.transpose(1, 2)
+    w_conv = conv_w.to(dtype=qkv.dtype)
+    if k_pad == 0:
+        qkv_conv = (qkv_t * w_conv[:, 0, 0].view(1, channels, 1)).transpose(1, 2)
+    else:
+        padded = F.pad(qkv_t, (k_pad, 0), value=0.0)
+        if reset_mask is None:
+            qkv_conv = F.conv1d(padded, w_conv, bias=None, groups=channels).transpose(1, 2)
+        else:
+            padded_resets = F.pad(reset_mask.to(dtype=torch.bool), (k_pad, 0), value=False)
+            seg_ids = padded_resets.to(torch.long).cumsum(dim=1)
+            cur_seg = seg_ids[:, k_pad : k_pad + seq_len]
+            w_2d = w_conv[:, 0, :]
+            acc = qkv_t * w_2d[:, k_pad].view(1, channels, 1)
+            for lag in range(1, conv_kernel):
+                start = k_pad - lag
+                same_doc = (seg_ids[:, start : start + seq_len] == cur_seg).unsqueeze(1)
+                tap = torch.where(same_doc, padded[:, :, start : start + seq_len], 0.0)
+                acc = acc + tap * w_2d[:, k_pad - lag].view(1, channels, 1)
+            qkv_conv = acc.transpose(1, 2)
+
+    qkv_act = F.silu(qkv_conv)
+    q, k, v = qkv_act.chunk(3, dim=-1)
+    qkv_dtype = qkv_act.dtype
+    q = F.normalize(
+        q.view(bsz, seq_len, n_heads, head_dim).transpose(1, 2), p=2, dim=-1, eps=1e-6
+    ).to(qkv_dtype)
+    k = F.normalize(
+        k.view(bsz, seq_len, n_heads, head_dim).transpose(1, 2), p=2, dim=-1, eps=1e-6
+    ).to(qkv_dtype)
+    v = v.view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
+
+    gates = F.linear(norm1_x, gate_w, gate_b)
+    a_raw, e_raw, w_raw = gates.split((n_heads, n_heads, d_model), dim=-1)
+    a = torch.exp(-F.softplus(-a_raw.transpose(1, 2).unsqueeze(-1)))
+    e = 2.0 * torch.sigmoid(e_raw.transpose(1, 2).unsqueeze(-1))
+    w = torch.sigmoid(w_raw.view(bsz, seq_len, n_heads, head_dim).transpose(1, 2))
+    return norm1_x, q, k, v, a, e, w
+
+
+def _block_post_ffn_core(
+    x: Tensor,
+    norm1_x: Tensor,
+    o: Tensor,
+    head_norm_w: Tensor,
+    out_gate_w: Tensor,
+    out_proj_w: Tensor,
+    norm2_w: Tensor,
+    ffn_gate_up_w: Tensor,
+    ffn_down_w: Tensor,
+    *,
+    n_heads: int,
+    head_dim: int,
+    eps: float,
+) -> Tensor:
+    bsz, seq_len, d_model = x.shape
+    orig_dtype = o.dtype
+    if orig_dtype in (torch.float16, torch.bfloat16):
+        o_f32 = F.rms_norm(o.float(), (head_dim,), eps=eps)
+        head_w = head_norm_w.to(dtype=torch.float32).view(1, n_heads, 1, head_dim)
+        o_norm = (o_f32 * head_w).to(orig_dtype)
+    else:
+        o_f = F.rms_norm(o, (head_dim,), eps=eps)
+        o_norm = o_f * head_norm_w.to(dtype=orig_dtype).view(1, n_heads, 1, head_dim)
+
+    o_flat = o_norm.transpose(1, 2).reshape(bsz, seq_len, d_model)
+    gated = o_flat * F.silu(F.linear(norm1_x, out_gate_w))
+    x = x + F.linear(gated, out_proj_w)
+
+    x_norm2 = rms_norm(x, norm2_w, eps)
+    ffn_a, ffn_b = F.linear(x_norm2, ffn_gate_up_w).chunk(2, dim=-1)
+    return x + F.linear(F.silu(ffn_a) * ffn_b, ffn_down_w)
+
+
+def _get_compiled_block_pre(
+    has_reset: bool,
+    n_heads: int,
+    head_dim: int,
+    conv_kernel: int,
+    eps: float,
+) -> Callable[..., tuple[Tensor, ...]]:
+    key = (has_reset, n_heads, head_dim, conv_kernel, eps)
+    cached = _COMPILED_BLOCK_PRE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def _fn(
+        x: Tensor,
+        norm1_w: Tensor,
+        qkv_w: Tensor,
+        conv_w: Tensor,
+        gate_w: Tensor,
+        gate_b: Tensor,
+        reset_mask: Tensor | None,
+    ) -> tuple[Tensor, ...]:
+        return _block_pre_core(
+            x,
+            norm1_w,
+            qkv_w,
+            conv_w,
+            gate_w,
+            gate_b,
+            reset_mask,
+            n_heads=n_heads,
+            head_dim=head_dim,
+            conv_kernel=conv_kernel,
+            eps=eps,
+        )
+
+    compiled = torch.compile(_fn, fullgraph=True, dynamic=False)
+    _COMPILED_BLOCK_PRE_CACHE[key] = compiled
+    return compiled
+
+
+def _get_compiled_block_post(
+    n_heads: int,
+    head_dim: int,
+    eps: float,
+) -> Callable[..., Tensor]:
+    key = (n_heads, head_dim, eps)
+    cached = _COMPILED_BLOCK_POST_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def _fn(
+        x: Tensor,
+        norm1_x: Tensor,
+        o: Tensor,
+        head_norm_w: Tensor,
+        out_gate_w: Tensor,
+        out_proj_w: Tensor,
+        norm2_w: Tensor,
+        ffn_gate_up_w: Tensor,
+        ffn_down_w: Tensor,
+    ) -> Tensor:
+        return _block_post_ffn_core(
+            x,
+            norm1_x,
+            o,
+            head_norm_w,
+            out_gate_w,
+            out_proj_w,
+            norm2_w,
+            ffn_gate_up_w,
+            ffn_down_w,
+            n_heads=n_heads,
+            head_dim=head_dim,
+            eps=eps,
+        )
+
+    compiled = torch.compile(_fn, fullgraph=True, dynamic=False)
+    _COMPILED_BLOCK_POST_CACHE[key] = compiled
+    return compiled
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +233,7 @@ class FastWeightMixer(nn.Module):
         *,
         conv_kernel: int = 4,
         chunk_size: int = 64,
+        scalar_gates: bool = True,
         decay_bias_init: float = 4.0,
         rms_norm_eps: float = 1e-6,
         residual_depth: int | None = None,
@@ -67,15 +251,17 @@ class FastWeightMixer(nn.Module):
         self.head_dim = head_dim
         self.conv_kernel = conv_kernel
         self.chunk_size = chunk_size
+        self.scalar_gates = scalar_gates
         self.decay_bias_init = decay_bias_init
         self.rms_norm_eps = rms_norm_eps
 
-        # 2-D hidden projections -> Muion; gates/conv/norms/scalars -> AdamW
+        # 2-D hidden projections -> Muon; gates/conv/norms/scalars -> AdamW
         self.qkv_proj = Linear(d_model, 3 * d_model, bias=False, use_muon=True)
         self.conv_weight = nn.Parameter(torch.empty(3 * d_model, 1, conv_kernel))
 
-        # Fused per-channel a / e / w gate projection (AdamW) + zero-init surprise gains
-        self.gate_proj = Linear(d_model, 3 * d_model, bias=True, use_muon=False)
+        # Per-head scalar a/e + per-channel w gates (default) or full per-channel a/e/w
+        gate_out_dim = (2 * n_heads + d_model) if scalar_gates else (3 * d_model)
+        self.gate_proj = Linear(d_model, gate_out_dim, bias=True, use_muon=False)
         self.surprise_e_gain = nn.Parameter(torch.zeros(n_heads))
         self.surprise_w_gain = nn.Parameter(torch.zeros(n_heads))
 
@@ -95,10 +281,11 @@ class FastWeightMixer(nn.Module):
 
         self.gate_proj.reset_parameters()
         assert self.gate_proj.bias is not None
+        decay_dims = self.n_heads if self.scalar_gates else self.d_model
         with torch.no_grad():
             # Decay a = exp(-softplus(-z)) = sigmoid(z): bias +4 -> a ~= 0.982 at init
-            self.gate_proj.bias[: self.d_model].fill_(self.decay_bias_init)
-            self.gate_proj.bias[self.d_model :].zero_()
+            self.gate_proj.bias[:decay_dims].fill_(self.decay_bias_init)
+            self.gate_proj.bias[decay_dims:].zero_()
 
         nn.init.zeros_(self.surprise_e_gain)
         nn.init.zeros_(self.surprise_w_gain)
@@ -177,6 +364,8 @@ class FastWeightMixer(nn.Module):
         state: MixerLayerState | None = None,
         surprise: Tensor | None = None,
         scan_mode: DeltaRuleMode = "auto",
+        fla_varlen: FlaVarlenMeta | None = None,
+        need_state: bool = True,
     ) -> tuple[Tensor, MixerLayerState]:
         """Run fast-weight mixer on `(B, T, d_model)` -> `(out, next_state)`."""
         bsz, seq_len, _ = x.shape
@@ -192,17 +381,28 @@ class FastWeightMixer(nn.Module):
         qkv = F.silu(qkv)
         q, k, v = qkv.chunk(3, dim=-1)
 
-        # Reshape to (B, H, T, D) and L2-normalize q, k per head
-        q = F.normalize(q.view(bsz, seq_len, h, d).transpose(1, 2), p=2, dim=-1, eps=1e-6)
-        k = F.normalize(k.view(bsz, seq_len, h, d).transpose(1, 2), p=2, dim=-1, eps=1e-6)
+        # Reshape to (B, H, T, D) and L2-normalize q, k per head; preserve autocast dtype (bf16/fp16)
+        qkv_dtype = qkv.dtype
+        q = F.normalize(q.view(bsz, seq_len, h, d).transpose(1, 2), p=2, dim=-1, eps=1e-6).to(
+            qkv_dtype
+        )
+        k = F.normalize(k.view(bsz, seq_len, h, d).transpose(1, 2), p=2, dim=-1, eps=1e-6).to(
+            qkv_dtype
+        )
         v = v.view(bsz, seq_len, h, d).transpose(1, 2)
 
-        # Per-channel gates
+        # Gates: per-head scalar a/e + per-channel w, or legacy per-channel a/e/w
         gates = self.gate_proj(x)
-        a_raw, e_raw, w_raw = gates.chunk(3, dim=-1)
-        a_raw = a_raw.view(bsz, seq_len, h, d).transpose(1, 2)
-        e_raw = e_raw.view(bsz, seq_len, h, d).transpose(1, 2)
-        w_raw = w_raw.view(bsz, seq_len, h, d).transpose(1, 2)
+        if self.scalar_gates:
+            a_raw, e_raw, w_raw = gates.split((h, h, self.d_model), dim=-1)
+            a_raw = a_raw.transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+            e_raw = e_raw.transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+            w_raw = w_raw.view(bsz, seq_len, h, d).transpose(1, 2)
+        else:
+            a_raw, e_raw, w_raw = gates.chunk(3, dim=-1)
+            a_raw = a_raw.view(bsz, seq_len, h, d).transpose(1, 2)
+            e_raw = e_raw.view(bsz, seq_len, h, d).transpose(1, 2)
+            w_raw = w_raw.view(bsz, seq_len, h, d).transpose(1, 2)
 
         if surprise is not None:
             m = surprise.to(device=x.device, dtype=e_raw.dtype)
@@ -227,6 +427,8 @@ class FastWeightMixer(nn.Module):
             reset_mask=reset_mask,
             chunk_size=self.chunk_size,
             mode=scan_mode,
+            fla_varlen=fla_varlen,
+            output_final_state=need_state,
         )
 
         # Per-head RMSNorm with fp32 variance reduction for fp16 and bf16 stability
@@ -260,6 +462,7 @@ class FastWeightBlock(nn.Module):
         *,
         conv_kernel: int = 4,
         chunk_size: int = 64,
+        scalar_gates: bool = True,
         decay_bias_init: float = 4.0,
         rms_norm_eps: float = 1e-6,
         residual_depth: int | None = None,
@@ -272,6 +475,7 @@ class FastWeightBlock(nn.Module):
             head_dim=head_dim,
             conv_kernel=conv_kernel,
             chunk_size=chunk_size,
+            scalar_gates=scalar_gates,
             decay_bias_init=decay_bias_init,
             rms_norm_eps=rms_norm_eps,
             residual_depth=residual_depth,
@@ -288,6 +492,7 @@ class FastWeightBlock(nn.Module):
             ffn_hidden=config.ffn_hidden,
             conv_kernel=config.conv_kernel,
             chunk_size=config.chunk_size,
+            scalar_gates=config.scalar_gates,
             decay_bias_init=config.decay_bias_init,
             rms_norm_eps=config.rms_norm_eps,
             residual_depth=config.n_layers,
@@ -311,13 +516,76 @@ class FastWeightBlock(nn.Module):
         state: MixerLayerState | None = None,
         surprise: Tensor | None = None,
         scan_mode: DeltaRuleMode = "auto",
+        fla_varlen: FlaVarlenMeta | None = None,
+        need_state: bool = True,
     ) -> tuple[Tensor, MixerLayerState]:
+        if (
+            not need_state
+            and x.device.type == "cuda"
+            and state is None
+            and surprise is None
+            and self.mixer.scalar_gates
+            and not torch.compiler.is_dynamo_compiling()
+        ):
+            m = self.mixer
+            assert m.gate_proj.bias is not None
+            pre_fn = _get_compiled_block_pre(
+                reset_mask is not None,
+                m.n_heads,
+                m.head_dim,
+                m.conv_kernel,
+                m.rms_norm_eps,
+            )
+            norm1_x, q, k, v, a, e, w = pre_fn(
+                x,
+                self.norm1.weight,
+                m.qkv_proj.weight,
+                m.conv_weight,
+                m.gate_proj.weight,
+                m.gate_proj.bias,
+                reset_mask,
+            )
+            o, next_fast_state = delta_rule(
+                q,
+                k,
+                v,
+                a,
+                e,
+                w,
+                initial_state=None,
+                reset_mask=reset_mask,
+                chunk_size=m.chunk_size,
+                mode=scan_mode,
+                fla_varlen=fla_varlen,
+                output_final_state=False,
+            )
+            post_fn = _get_compiled_block_post(m.n_heads, m.head_dim, m.rms_norm_eps)
+            x_out = post_fn(
+                x,
+                norm1_x,
+                o,
+                m.head_norm_weight,
+                m.out_gate.weight,
+                m.out_proj.weight,
+                self.norm2.weight,
+                self.ffn.gate_up_proj.weight,
+                self.ffn.down_proj.weight,
+            )
+            empty_state = MixerLayerState(
+                conv_state=x.new_empty(0),
+                conv_resets=x.new_empty(0, dtype=torch.bool),
+                fast_state=next_fast_state,
+            )
+            return x_out, empty_state
+
         mix_out, next_state = self.mixer(
             self.norm1(x),
             reset_mask=reset_mask,
             state=state,
             surprise=surprise,
             scan_mode=scan_mode,
+            fla_varlen=fla_varlen,
+            need_state=need_state,
         )
         x = x + mix_out
         x = x + self.ffn(self.norm2(x))

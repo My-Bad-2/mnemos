@@ -15,12 +15,24 @@ Copyright [2026] [Yash Verma]
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
+
+try:
+    from fla.ops.gated_delta_rule import (  # type: ignore[import-not-found]
+        chunk_gated_delta_rule as _fla_chunk_gated_delta_rule,
+    )
+    from fla.ops.utils import (  # type: ignore[import-not-found]
+        prepare_chunk_indices as _fla_prepare_chunk_indices,
+    )
+except ImportError:
+    _fla_chunk_gated_delta_rule = None
+    _fla_prepare_chunk_indices = None
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -28,6 +40,52 @@ if TYPE_CHECKING:
 DeltaRuleMode = Literal["auto", "chunkwise", "recurrent"]
 
 _COMPILED_SCAN_CACHE: dict[tuple[bool, int], Callable[..., tuple[Tensor, Tensor]]] = {}
+_COMPILED_WY_CACHE: dict[tuple[bool, torch.dtype, int], Callable[..., tuple[Tensor, Tensor]]] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class FlaVarlenMeta:
+    """Precomputed varlen metadata shared across all layers for a single packed microbatch."""
+
+    cu_seqlens: Tensor
+    cu_seqlens_cpu: Tensor | None
+    chunk_indices: Tensor | None
+    start_idx: Tensor
+    row_end: Tensor
+
+
+def is_fla_available() -> bool:
+    """Return True when `fla` gated delta rule Triton kernels are importable."""
+    return _fla_chunk_gated_delta_rule is not None
+
+
+def prepare_fla_varlen(reset_mask: Tensor, chunk_size: int = 64) -> FlaVarlenMeta:
+    """Compute `cu_seqlens` and `chunk_indices` once for an entire batch across all layers."""
+    if reset_mask.ndim != 2 or reset_mask.dtype != torch.bool:
+        raise ValueError(
+            f"Expected 2-D bool reset_mask (B, T), got shape={tuple(reset_mask.shape)}, dtype={reset_mask.dtype}."
+        )
+    b, t = reset_mask.shape
+    doc_starts = reset_mask.clone()
+    doc_starts[:, 0] = True
+    start_idx = torch.nonzero(doc_starts.reshape(-1), as_tuple=False).squeeze(-1).to(torch.long)
+    cu_seqlens = torch.cat(
+        (start_idx, torch.tensor([b * t], device=reset_mask.device, dtype=torch.long))
+    )
+    cu_seqlens_cpu = cu_seqlens.cpu()
+    chunk_indices = (
+        _fla_prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+        if _fla_prepare_chunk_indices is not None
+        else None
+    )
+    row_end = (torch.arange(b, device=reset_mask.device, dtype=torch.long) + 1) * t
+    return FlaVarlenMeta(
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        chunk_indices=chunk_indices,
+        start_idx=start_idx,
+        row_end=row_end,
+    )
 
 
 def _state_dtype(x_dtype: torch.dtype) -> torch.dtype:
@@ -53,18 +111,20 @@ def _validate_delta_inputs(
     if t <= 0:
         raise ValueError(f"Sequence length T must be positive, got {t}.")
 
-    for name, tensor in (("k", k), ("v", v), ("a", a), ("w", w)):
+    for name, tensor in (("k", k), ("v", v)):
         if tensor.shape != shape:
             raise ValueError(f"Expected '{name}' shape {tuple(shape)}, got {tuple(tensor.shape)}.")
         if tensor.device != q.device:
             raise ValueError(f"Expected '{name}' on device {q.device}, got {tensor.device}.")
 
-    if e.shape not in (shape, (b, h, t, 1)):
-        raise ValueError(
-            f"Expected 'e' shape {tuple(shape)} or {(b, h, t, 1)}, got {tuple(e.shape)}."
-        )
-    if e.device != q.device:
-        raise ValueError(f"Expected 'e' on device {q.device}, got {e.device}.")
+    for name, tensor in (("a", a), ("e", e), ("w", w)):
+        if tensor.shape not in (shape, (b, h, t, 1)):
+            raise ValueError(
+                f"Expected '{name}' shape {tuple(shape)} or {(b, h, t, 1)}, "
+                f"got {tuple(tensor.shape)}."
+            )
+        if tensor.device != q.device:
+            raise ValueError(f"Expected '{name}' on device {q.device}, got {tensor.device}.")
 
     if initial_state is not None:
         if initial_state.shape != (b, h, d, d):
@@ -101,23 +161,26 @@ def delta_rule_step(
     """Single-step streaming decode update.
 
     Shapes:
-        q, k, v, a, w: (B, H, D)
-        e: (B, H, D) or (B, H, 1)
+        q, k, v: (B, H, D)
+        a, e, w: (B, H, D) or (B, H, 1)
         state: (B, H, D, D)
         reset: optional bool (B,)
     """
     if q.ndim != 3:
         raise ValueError(f"Expected 3-D tensors (B, H, D), got {tuple(q.shape)}.")
     b, h, d = q.shape
-    for name, tensor in (("k", k), ("v", v), ("a", a), ("w", w)):
+    for name, tensor in (("k", k), ("v", v)):
         if tensor.shape != (b, h, d):
             raise ValueError(f"Expected '{name}' shape {(b, h, d)}, got {tuple(tensor.shape)}.")
         if tensor.device != q.device:
             raise ValueError(f"Expected '{name}' on device {q.device}, got {tensor.device}.")
-    if e.shape not in ((b, h, d), (b, h, 1)):
-        raise ValueError(f"Expected 'e' shape {(b, h, d)} or {(b, h, 1)}, got {tuple(e.shape)}.")
-    if e.device != q.device:
-        raise ValueError(f"Expected 'e' on device {q.device}, got {e.device}.")
+    for name, tensor in (("a", a), ("e", e), ("w", w)):
+        if tensor.shape not in ((b, h, d), (b, h, 1)):
+            raise ValueError(
+                f"Expected '{name}' shape {(b, h, d)} or {(b, h, 1)}, got {tuple(tensor.shape)}."
+            )
+        if tensor.device != q.device:
+            raise ValueError(f"Expected '{name}' on device {q.device}, got {tensor.device}.")
     if state.shape != (b, h, d, d):
         raise ValueError(f"Expected state shape {(b, h, d, d)}, got {tuple(state.shape)}.")
     if state.device != q.device:
@@ -252,6 +315,306 @@ def _get_compiled_scan(with_reset: bool, steps: int) -> Callable[..., tuple[Tens
     return compiled
 
 
+def _exact_unit_tril_inv(n_mat: Tensor, eye: Tensor) -> Tensor:
+    """Compute `(I + N)^{-1}` exactly in `ceil(log2(C))` matrix squarings for strictly lower `N`."""
+    c = n_mat.shape[-1]
+    inv = eye - n_mat
+    if c <= 1:
+        return inv
+    power = torch.matmul(n_mat, n_mat)
+    step = 2
+    while step < c:
+        inv = torch.matmul(inv, eye + power)
+        step *= 2
+        if step < c:
+            power = torch.matmul(power, power)
+    return inv
+
+
+def _wy_scalar_core(
+    q_c: Tensor,
+    k_c: Tensor,
+    v_c: Tensor,
+    a_c: Tensor,
+    e_c: Tensor,
+    w_c: Tensor,
+    s0: Tensor,
+    r_c: Tensor | None,
+    tril: Tensor,
+    strict: Tensor,
+    eye: Tensor,
+    *,
+    mat_dtype: torch.dtype,
+) -> tuple[Tensor, Tensor]:
+    """Parallel WY chunkwise core for per-head scalar decay `a` and erase `e` `(B, H, N, C, 1)`."""
+    b, h, num_chunks, c, d = q_c.shape
+    s_dtype = s0.dtype
+    log_a = torch.log(a_c.to(s_dtype).clamp_min(1e-12)).squeeze(-1)  # (B, H, N, C)
+
+    if r_c is not None:
+        seg = r_c.to(torch.int32).cumsum(dim=-1)  # (B, N, C)
+        same = seg.unsqueeze(-1).eq(seg.unsqueeze(-2))  # (B, N, C, C)
+        m_tril = (tril[None, None] & same).unsqueeze(1)  # (B, 1, N, C, C)
+        m_strict = (strict[None, None] & same).unsqueeze(1)
+        g = torch.matmul(m_tril.to(s_dtype), log_a.unsqueeze(-1)).squeeze(-1)  # (B, H, N, C)
+        from_s0 = seg.eq(0)[:, None, :, :, None]
+        end_seg = seg[:, :, -1]
+        s0_alive = end_seg.eq(0)[:, None, :, None, None]
+        upd_alive = seg.eq(end_seg.unsqueeze(-1))[:, None, :, :, None]
+    else:
+        m_tril = tril[None, None, None]  # (1, 1, 1, C, C)
+        m_strict = strict[None, None, None]
+        g = log_a.cumsum(dim=-1)
+        from_s0 = None
+        s0_alive = None
+        upd_alive = None
+
+    diff = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp_max(0.0)
+    decay = torch.where(m_tril, torch.exp(diff), 0.0)  # (B, H, N, C, C)
+
+    q_m = q_c.to(mat_dtype)
+    k_m = k_c.to(mat_dtype)
+    kk = torch.matmul(k_m, k_m.transpose(-1, -2)).to(s_dtype)
+    qk = torch.matmul(q_m, k_m.transpose(-1, -2)).to(s_dtype)
+
+    n_mat = e_c.to(s_dtype) * torch.where(m_strict, decay * kk, 0.0)
+    m_mat = (decay * qk).to(mat_dtype)
+    l_inv = _exact_unit_tril_inv(n_mat, eye).to(mat_dtype)
+
+    gamma = torch.exp(g).unsqueeze(-1)  # (B, H, N, C, 1)
+    k_f = k_c.to(s_dtype)
+    q_f = q_c.to(s_dtype)
+    if from_s0 is not None:
+        k_scaled = torch.where(from_s0, k_f * gamma, 0.0)
+        q_scaled = torch.where(from_s0, q_f * gamma, 0.0).to(mat_dtype)
+    else:
+        k_scaled = k_f * gamma
+        q_scaled = (q_f * gamma).to(mat_dtype)
+
+    g_end = g[:, :, :, -1:]  # (B, H, N, 1)
+    k_end_raw = k_f * torch.exp((g_end - g).clamp_max(0.0)).unsqueeze(-1)
+    if upd_alive is not None:
+        k_end = torch.where(upd_alive, k_end_raw, 0.0).to(mat_dtype)
+    else:
+        k_end = k_end_raw.to(mat_dtype)
+
+    u_all = torch.matmul(l_inv, (w_c.to(s_dtype) * v_c.to(s_dtype)).to(mat_dtype))
+    w_all = torch.matmul(l_inv, (e_c.to(s_dtype) * k_scaled).to(mat_dtype))
+    exp_g_end = torch.exp(g_end).unsqueeze(-1)  # (B, H, N, 1, 1)
+
+    s = s0
+    out_chunks: list[Tensor] = []
+    for idx in range(num_chunks):
+        s_m = s.to(mat_dtype)
+        s_t = s_m.transpose(-1, -2)
+        delta = u_all[:, :, idx] - torch.matmul(w_all[:, :, idx], s_t)
+        o_c = torch.matmul(q_scaled[:, :, idx], s_t) + torch.matmul(m_mat[:, :, idx], delta)
+        out_chunks.append(o_c)
+        s_dec = s * exp_g_end[:, :, idx]
+        s_car = torch.where(s0_alive[:, :, idx], s_dec, 0.0) if s0_alive is not None else s_dec
+        s = s_car + torch.matmul(delta.transpose(-1, -2), k_end[:, :, idx]).to(s_dtype)
+
+    out = torch.cat(out_chunks, dim=-2).reshape(b, h, num_chunks * c, d)
+    return out, s
+
+
+def _get_compiled_wy(
+    with_reset: bool,
+    mat_dtype: torch.dtype,
+    steps: int,
+) -> Callable[..., tuple[Tensor, Tensor]]:
+    key = (with_reset, mat_dtype, steps)
+    cached = _COMPILED_WY_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def _wy_fn(
+        q_c: Tensor,
+        k_c: Tensor,
+        v_c: Tensor,
+        a_c: Tensor,
+        e_c: Tensor,
+        w_c: Tensor,
+        s0: Tensor,
+        r_c: Tensor | None,
+        tril: Tensor,
+        strict: Tensor,
+        eye: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        return _wy_scalar_core(
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            e_c,
+            w_c,
+            s0,
+            r_c,
+            tril,
+            strict,
+            eye,
+            mat_dtype=mat_dtype,
+        )
+
+    compiled = torch.compile(_wy_fn, fullgraph=True, dynamic=None)
+    _COMPILED_WY_CACHE[key] = compiled
+    return compiled
+
+
+def _delta_rule_wy_scalar(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    a: Tensor,
+    e: Tensor,
+    w: Tensor,
+    *,
+    initial_state: Tensor | None,
+    reset_mask: Tensor | None,
+    chunk_size: int,
+) -> tuple[Tensor, Tensor]:
+    b, h, t, d = q.shape
+    orig_dtype = q.dtype
+    s_dtype = _state_dtype(orig_dtype)
+    c = min(chunk_size, 32, t)
+    pad = (c - (t % c)) % c
+
+    q_p, k_p, v_p = q, k, v
+    a_p, e_p, w_p = a, e, w
+    r_p = reset_mask
+    if pad > 0:
+        q_p = F.pad(q_p, (0, 0, 0, pad), value=0.0)
+        k_p = F.pad(k_p, (0, 0, 0, pad), value=0.0)
+        v_p = F.pad(v_p, (0, 0, 0, pad), value=0.0)
+        a_p = F.pad(a_p, (0, 0, 0, pad), value=1.0)
+        e_p = F.pad(e_p, (0, 0, 0, pad), value=0.0)
+        w_p = F.pad(w_p, (0, 0, 0, pad), value=0.0)
+        if r_p is not None:
+            r_p = F.pad(r_p, (0, pad), value=False)
+
+    num_chunks = (t + pad) // c
+    w_dim = w_p.shape[-1]
+    q_c = q_p.view(b, h, num_chunks, c, d)
+    k_c = k_p.view(b, h, num_chunks, c, d)
+    v_c = v_p.view(b, h, num_chunks, c, d)
+    a_c = a_p.view(b, h, num_chunks, c, 1)
+    e_c = e_p.view(b, h, num_chunks, c, 1)
+    w_c = w_p.view(b, h, num_chunks, c, w_dim)
+    r_c = r_p.view(b, num_chunks, c) if r_p is not None else None
+
+    s0 = (
+        initial_state.to(s_dtype)
+        if initial_state is not None
+        else torch.zeros((b, h, d, d), device=q.device, dtype=s_dtype)
+    )
+    tril = torch.ones((c, c), device=q.device, dtype=torch.bool).tril(diagonal=0)
+    strict = torch.ones((c, c), device=q.device, dtype=torch.bool).tril(diagonal=-1)
+    eye = torch.eye(c, device=q.device, dtype=s_dtype)
+
+    if s_dtype == torch.float64:
+        mat_dtype = torch.float64
+    elif orig_dtype in (torch.bfloat16, torch.float16) and q.device.type in {"cuda", "tpu"}:
+        mat_dtype = orig_dtype
+    else:
+        mat_dtype = s_dtype
+
+    use_compiled_cuda = (
+        c >= 8
+        and q.device.type == "cuda"
+        and s_dtype != torch.float64
+        and not torch.compiler.is_dynamo_compiling()
+    )
+    if use_compiled_cuda:
+        wy_fn = _get_compiled_wy(r_c is not None, mat_dtype, c)
+        out, s = wy_fn(q_c, k_c, v_c, a_c, e_c, w_c, s0, r_c, tril, strict, eye)
+    else:
+        out, s = _wy_scalar_core(
+            q_c,
+            k_c,
+            v_c,
+            a_c,
+            e_c,
+            w_c,
+            s0,
+            r_c,
+            tril,
+            strict,
+            eye,
+            mat_dtype=mat_dtype,
+        )
+
+    if pad > 0:
+        out = out[:, :, :t, :]
+    return out.to(orig_dtype), s
+
+
+def _delta_rule_fla(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    a: Tensor,
+    e: Tensor,
+    w: Tensor,
+    *,
+    initial_state: Tensor | None,
+    reset_mask: Tensor | None,
+    fla_varlen: FlaVarlenMeta | None = None,
+    output_final_state: bool = True,
+) -> tuple[Tensor, Tensor]:
+    assert _fla_chunk_gated_delta_rule is not None
+    fla_fn = cast("Callable[..., tuple[Tensor, Tensor | None]]", _fla_chunk_gated_delta_rule)
+    b, h, t, d = q.shape
+    orig_dtype = q.dtype
+
+    q_bthd = q.transpose(1, 2)
+    k_bthd = k.transpose(1, 2)
+    e_f = e.float()
+    g_bth = torch.log(a.float().clamp_min(1e-6)).squeeze(-1).transpose(1, 2)
+    beta_bth = e_f.squeeze(-1).transpose(1, 2)
+    v_eff_bthd = ((w.float() / e_f.clamp_min(1e-6)) * v.float()).to(orig_dtype).transpose(1, 2)
+
+    if reset_mask is not None or fla_varlen is not None:
+        assert reset_mask is not None or fla_varlen is not None
+        meta = fla_varlen if fla_varlen is not None else prepare_fla_varlen(cast("Tensor", reset_mask))
+        o_t, final_states = fla_fn(
+            q_bthd.reshape(1, b * t, h, d).contiguous(),
+            k_bthd.reshape(1, b * t, h, d).contiguous(),
+            v_eff_bthd.reshape(1, b * t, h, d).contiguous(),
+            g_bth.reshape(1, b * t, h).contiguous(),
+            beta_bth.reshape(1, b * t, h).contiguous(),
+            scale=1.0,
+            initial_state=None,
+            output_final_state=output_final_state,
+            state_v_first=True,
+            cu_seqlens=meta.cu_seqlens,
+            cu_seqlens_cpu=meta.cu_seqlens_cpu,
+            chunk_indices=meta.chunk_indices,
+        )
+        out = o_t.view(b, t, h, d).transpose(1, 2).to(orig_dtype)
+        if not output_final_state or final_states is None:
+            return out, q.new_empty((b, h, 0, 0), dtype=torch.float32)
+        last_seg = torch.searchsorted(meta.start_idx, meta.row_end, right=False) - 1
+        s_out = final_states[last_seg].to(torch.float32)
+        return out, s_out
+
+    s0 = None if initial_state is None else initial_state.float().contiguous()
+    o_t, s_out_opt = fla_fn(
+        q_bthd.contiguous(),
+        k_bthd.contiguous(),
+        v_eff_bthd.contiguous(),
+        g_bth.contiguous(),
+        beta_bth.contiguous(),
+        scale=1.0,
+        initial_state=s0,
+        output_final_state=output_final_state,
+        state_v_first=True,
+    )
+    out = o_t.transpose(1, 2).to(orig_dtype)
+    if not output_final_state or s_out_opt is None:
+        return out, q.new_empty((b, h, 0, 0), dtype=torch.float32)
+    return out, s_out_opt.to(torch.float32)
+
+
 def delta_rule_chunkwise(
     q: Tensor,
     k: Tensor,
@@ -263,11 +626,14 @@ def delta_rule_chunkwise(
     initial_state: Tensor | None = None,
     reset_mask: Tensor | None = None,
     chunk_size: int = 32,
+    fla_varlen: FlaVarlenMeta | None = None,
+    output_final_state: bool = True,
 ) -> tuple[Tensor, Tensor]:
-    """Chunked scan of the Delta Rule with per-chunk activation checkpointing.
+    """Chunkwise Delta Rule dispatcher.
 
-    Fuses intra-chunk steps under `torch.compile` on CUDA so no 5-D `(B, H, D, C, C)`
-    tensors are ever materialized, while accumulating state `S` in f32 (f64 for gradcheck).
+    - Per-head scalar `(a, e)`: uses fused `fla` Triton kernels on CUDA (`bf16`/`fp16`) when
+      available and safe, falling back to exact Neumann-inverse parallel WY on CPU/TPU/`f64`/compile.
+    - Per-channel `(a, e)`: uses compiled C=32 chunk scan with per-chunk checkpointing.
     """
     if chunk_size <= 0:
         msg = f"chunk_size must be positive, got {chunk_size}."
@@ -276,7 +642,44 @@ def delta_rule_chunkwise(
     b, h, t, d = _validate_delta_inputs(q, k, v, a, e, w, initial_state, reset_mask)
     orig_dtype = q.dtype
     s_dtype = _state_dtype(orig_dtype)
-    scalar_erase = e.shape[-1] == 1
+    scalar_ae = a.shape[-1] == 1 and e.shape[-1] == 1
+
+    if scalar_ae:
+        can_use_fla = (
+            _fla_chunk_gated_delta_rule is not None
+            and q.device.type == "cuda"
+            and orig_dtype in (torch.bfloat16, torch.float16)
+            and not torch.compiler.is_dynamo_compiling()
+            and not (initial_state is not None and reset_mask is not None)
+        )
+        if can_use_fla:
+            return _delta_rule_fla(
+                q,
+                k,
+                v,
+                a,
+                e,
+                w,
+                initial_state=initial_state,
+                reset_mask=reset_mask,
+                fla_varlen=fla_varlen,
+                output_final_state=output_final_state,
+            )
+        return _delta_rule_wy_scalar(
+            q,
+            k,
+            v,
+            a,
+            e,
+            w,
+            initial_state=initial_state,
+            reset_mask=reset_mask,
+            chunk_size=chunk_size,
+        )
+
+    a_dim = a.shape[-1]
+    e_dim = e.shape[-1]
+    w_dim = w.shape[-1]
 
     c = min(chunk_size, 32, t)
     pad = (c - (t % c)) % c
@@ -300,9 +703,9 @@ def delta_rule_chunkwise(
     q_chunks = q_f.view(b, h, num_chunks, c, d)
     k_chunks = k_f.view(b, h, num_chunks, c, d)
     v_chunks = v_f.view(b, h, num_chunks, c, d)
-    a_chunks = a_f.view(b, h, num_chunks, c, d)
-    e_chunks = e_f.view(b, h, num_chunks, c, 1 if scalar_erase else d)
-    w_chunks = w_f.view(b, h, num_chunks, c, d)
+    a_chunks = a_f.view(b, h, num_chunks, c, a_dim)
+    e_chunks = e_f.view(b, h, num_chunks, c, e_dim)
+    w_chunks = w_f.view(b, h, num_chunks, c, w_dim)
     r_chunks = reset_mask.view(b, num_chunks, c) if reset_mask is not None else None
 
     s = (
@@ -390,6 +793,8 @@ def delta_rule(
     reset_mask: Tensor | None = None,
     chunk_size: int = 32,
     mode: DeltaRuleMode = "auto",
+    fla_varlen: FlaVarlenMeta | None = None,
+    output_final_state: bool = True,
 ) -> tuple[Tensor, Tensor]:
     """Unified delta-rule dispatcher."""
     if q.ndim != 4:
@@ -411,5 +816,7 @@ def delta_rule(
             initial_state=initial_state,
             reset_mask=reset_mask,
             chunk_size=chunk_size,
+            fla_varlen=fla_varlen,
+            output_final_state=output_final_state,
         )
     raise ValueError(f"Unknown delta_rule mode '{mode}'.")

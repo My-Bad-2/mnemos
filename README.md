@@ -5,7 +5,7 @@ MNEMOS is a tokenizer-free 3-level (`byte` / `chunk` / `thought`) hybrid recurre
 The repository ships:
 - **Phase 0**: Engine primitives (`ops`, `nn`, `optim`, `io`, `device`, `runtime`) and provenance-gated loss masking.
 - **Phase 1**: Byte baselines (`ByteBigram`, 1.2M `ByteMLP`), Hugging Face / Kaggle / HTTP downloader, streaming Parquet/text byte sharder, live Matplotlib telemetry monitor, and autoregressive UTF-8 streaming generator.
-- **Phase 2**: 25.4M-parameter 8-layer `MnemosMixerLM` (`FastWeightMixer` + `FastWeightBlock` + `SwiGLU`), pinned async `PackedSequenceLoader`, Muon + AdamW dual optimizer, and long-horizon memory / provenance probes.
+- **Phase 2**: 23.1M-parameter 8-layer `MnemosMixerLM` (`FastWeightMixer` with Gated DeltaNet scalar decay/erase + `FastWeightBlock` + `SwiGLU`), pinned async `PackedSequenceLoader`, Muon + AdamW dual optimizer, pure-PyTorch parallel WY + optional `fla-core[cuda]` Triton acceleration, and long-horizon memory / provenance probes.
 
 ---
 
@@ -123,12 +123,12 @@ mnemos-train --shard-dir datasets/p1 --output-dir runs/p1 --device cuda --compil
 mnemos-eval --shard-dir datasets/p1 --split val --bigram runs/p1/bigram.safetensors --mlp-weights runs/p1/checkpoints/final/weights.safetensors --device auto --autocast
 ```
 
-#### Phase 2 (`MnemosMixerLM` 25.4M)
+#### Phase 2 (`MnemosMixerLM` 23.1M)
 
 ```bash
 # Unlimited by default; bound via --config configs/phase2.json, --total-bytes, --epochs, or --max-steps
-mnemos-train-p2 --shard-dir datasets/p1 --output-dir runs/p2 --device cuda --batch-size 4 --grad-accum 16 --compile --live-plot
-mnemos-eval-p2 --shard-dir datasets/p1 --checkpoint runs/p2/checkpoints/final --split val --device auto --autocast
+mnemos-train-p2 --shard-dir datasets/minipile-out --output-dir runs/p2 --device cuda --batch-size 8 --grad-accum 8 --compile --live-plot
+mnemos-eval-p2 --shard-dir datasets/minipile-out --checkpoint runs/p2/checkpoints/final --split val --device auto --autocast
 ```
 
 ### 4. Live Plot GUI / Telemetry

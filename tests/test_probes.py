@@ -112,7 +112,7 @@ def test_running_parity_probe_learns_1x_and_generalizes_to_4x() -> None:
         decay_bias_init=6.0,
     )
     model = MnemosMixerLM(cfg)
-    opt = torch.optim.AdamW(model.parameters(), lr=1.5e-2, weight_decay=0.0)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-2, weight_decay=0.0)
 
     model.train()
     # Stage 1: short T=16 breaks the XOR symmetry quickly; Stage 2: T=32 refines long-range decay

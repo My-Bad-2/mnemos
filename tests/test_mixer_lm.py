@@ -13,14 +13,14 @@ def test_mixer_lm_exact_plan_param_counts_flops_and_muon_split() -> None:
     cfg = Phase2ModelConfig()
     model = MnemosMixerLM(cfg)
 
-    # Non-embedding count matches Plan §7.8 (19.03M) to the single parameter
-    assert model.non_embed_parameters == cfg.expected_non_embed_params == 19_029_984
+    # Non-embedding count with scalar_gates=True (16.70M)
+    assert model.non_embed_parameters == cfg.expected_non_embed_params == 16_701_504
     # Total includes 10 * 384 = 3,840 zero-init provenance/mode rows inside Phase 0 ByteEmbedding
-    assert model.num_parameters == cfg.expected_total_params + 10 * cfg.d_model == 25_427_808
+    assert model.num_parameters == cfg.expected_total_params + 10 * cfg.d_model == 23_099_328
 
-    # Analytical forward FLOPs/byte should sit near ~38-39 MFLOP/byte (Plan p. 107)
+    # Analytical forward FLOPs/byte sits around ~33.6 MFLOP/byte
     flops = model.flops_per_byte()
-    assert 35e6 <= flops <= 42e6
+    assert 30e6 <= flops <= 42e6
 
     # Muon must receive exactly 4 hidden 2-D matrices per block (qkv, out, gate_up, down) * 8 = 32
     split = split_parameters(model)

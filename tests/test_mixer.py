@@ -13,9 +13,12 @@ def test_fast_weight_block_exact_plan_param_count_and_muon_routing() -> None:
     cfg = Phase2ModelConfig()
     block = FastWeightBlock.from_config(cfg)
 
-    # Exact match to Plan §7.8 (2.37M per block = 2,366,220 params)
-    assert block.num_parameters == 2_366_220
+    # Scalar-gate Gated DeltaNet block count (2,075,160 params); legacy per-channel keeps 2,366,220
+    assert block.num_parameters == 2_075_160
     assert block.num_parameters == cfg.expected_block_params
+    legacy_cfg = Phase2ModelConfig(scalar_gates=False)
+    assert FastWeightBlock.from_config(legacy_cfg).num_parameters == 2_366_220
+    assert legacy_cfg.expected_block_params == 2_366_220
 
     # Verify Phase 0 Muon/AdamW parameter routing matches Plan p. 109
     split = split_parameters(block)
@@ -100,7 +103,9 @@ def test_fast_weight_mixer_initial_gate_ranges_and_bos_isolation() -> None:
 
     # Check initial decay a starts near 0.982 (bias +4), erase e in (0, 2), write w in (0, 1)
     x_zero = torch.zeros(1, 4, 64)
-    a_raw, e_raw, w_raw = mixer.gate_proj(x_zero).chunk(3, dim=-1)
+    a_raw, e_raw, w_raw = mixer.gate_proj(x_zero).split(
+        (mixer.n_heads, mixer.n_heads, mixer.d_model), dim=-1
+    )
     a_init = torch.exp(-torch.nn.functional.softplus(-a_raw))
     e_init = 2.0 * torch.sigmoid(e_raw)
     w_init = torch.sigmoid(w_raw)
