@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors.torch import save_file
 
 from mnemos.cli.generate import main as generate_cli_main
 from mnemos.config import (
@@ -16,20 +17,26 @@ from mnemos.config import (
     LicenseClass,
     MonitorConfig,
     Phase1ModelConfig,
+    Phase2ModelConfig,
+    Phase2TrainConfig,
     SpecialByte,
     TrainConfig,
 )
 from mnemos.data.loader import ByteWindowLoader, ShardCorpus
 from mnemos.data.sharding import ByteShardBuilder, RawDocument
+from mnemos.device import probe_device
 from mnemos.infer import (
     ByteBigramAdapter,
     ByteGenerator,
     ByteMLPAdapter,
     GenerationConfig,
     GenerationSession,
+    IncrementalByteModel,
+    MixerLMAdapter,
     load_generation_model,
     sample_next_byte,
 )
+from mnemos.models import MixerCache, MnemosMixerLM
 from mnemos.models.ngram import ByteBigram, ByteMLP
 from mnemos.ops import delta_rule_chunkwise, delta_rule_step
 from mnemos.train.loop import save_phase1_checkpoint
@@ -409,3 +416,82 @@ def test_load_generation_model_and_cli_modes_and_interrupt(
     )
     assert rc_term == 128 + int(signal.SIGTERM)
     _ = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.eng
+def test_mixer_lm_adapter_prefill_and_step_match_full_forward() -> None:
+    torch.manual_seed(1337)
+    cfg = Phase2ModelConfig(
+        d_model=48,
+        n_layers=2,
+        n_heads=3,
+        head_dim=16,
+        ffn_hidden=96,
+        conv_kernel=4,
+        chunk_size=16,
+        ngram_orders=(3, 4),
+        ngram_buckets=128,
+    )
+    model = MnemosMixerLM(cfg)
+    spec = probe_device("cpu")
+    adapter = MixerLMAdapter(model, spec=spec, dtype=torch.float32, prepend_bos=True)
+    assert isinstance(adapter, IncrementalByteModel)
+
+    prompt = b"The MNEMOS fast-weight"
+    cont = b" mixer!"
+    full_ids = torch.tensor(
+        [[int(SpecialByte.BOS), *prompt, *cont]],
+        dtype=torch.long,
+    )
+    with torch.inference_mode():
+        full_logits = model(full_ids, scan_mode="chunkwise")
+        assert isinstance(full_logits, torch.Tensor)
+
+    logits, cache = adapter.prefill(torch.tensor(list(prompt), dtype=torch.long))
+    assert isinstance(cache, MixerCache)
+    assert torch.allclose(logits, full_logits[0, len(prompt)], atol=1e-5, rtol=1e-5)
+
+    mem_baseline = cache.memory_bytes()
+    for offset, byte_val in enumerate(cont):
+        logits, cache = adapter.step(torch.tensor([byte_val], dtype=torch.long), cache)
+        assert cache.memory_bytes() == mem_baseline
+        exp = full_logits[0, len(prompt) + 1 + offset]
+        assert torch.allclose(logits, exp, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.eng
+def test_load_generation_model_autodetects_mixer_checkpoint_and_streams(tmp_path: Path) -> None:
+    torch.manual_seed(7)
+    m_cfg = Phase2ModelConfig(
+        d_model=48,
+        n_layers=2,
+        n_heads=3,
+        head_dim=16,
+        ffn_hidden=96,
+        conv_kernel=4,
+        chunk_size=16,
+        ngram_orders=(3, 4),
+        ngram_buckets=128,
+    )
+    t_cfg = Phase2TrainConfig(seq_len=64, model=m_cfg)
+    model = MnemosMixerLM(m_cfg)
+
+    ckpt_dir = tmp_path / "mixer_ckpt"
+    ckpt_dir.mkdir()
+    save_file(
+        {k: v.detach().contiguous() for k, v in model.state_dict().items()},
+        str(ckpt_dir / "weights.safetensors"),
+    )
+    (ckpt_dir / "config.json").write_text(t_cfg.to_json() + "\n", encoding="utf-8")
+
+    adapter, _ = load_generation_model(ckpt_dir, device="cpu", dtype="fp32")
+    assert isinstance(adapter, MixerLMAdapter)
+
+    gen = ByteGenerator(adapter)
+    out_bytes, updated_session = gen.generate_bytes(
+        b"Hello MNEMOS",
+        GenerationConfig(max_bytes=16, temperature=0.8, top_k=16, seed=42),
+    )
+    assert isinstance(out_bytes, bytes)
+    assert isinstance(updated_session.state, MixerCache)
+    assert len(out_bytes) <= 16

@@ -30,7 +30,7 @@ from mnemos.config import VOCAB_SIZE, DataBucket, LicenseClass, SpecialByte
 from mnemos.data.sharding import RawDocument, normalize_utf8_text
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Generator, Iterator, Mapping, Sequence
 
 DEFAULT_TEXT_COLUMNS: tuple[str, ...] = ("text", "content", "code", "document", "body")
 DEFAULT_PARQUET_BATCH_SIZE: int = 4096
@@ -202,7 +202,7 @@ def iter_parquet_rows(
     skip_empty: bool = True,
     max_rows: int | None = None,
     max_files: int | None = None,
-) -> Iterator[tuple[Path, int, str, dict[str, Any]]]:
+) -> Generator[tuple[Path, int, str, dict[str, Any]], None, None]:
     """Stream `(path, row_index, text, extras)` from Parquet files with bounded RAM & FD cleanup."""
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
@@ -269,7 +269,7 @@ def iter_parquet_texts(
     skip_empty: bool = True,
     max_rows: int | None = None,
     max_files: int | None = None,
-) -> Iterator[str]:
+) -> Generator[str, None, None]:
     """Stream non-empty UTF-8 text entries from one or more `.parquet` files."""
     gen = iter_parquet_rows(
         paths,
@@ -297,7 +297,7 @@ def iter_parquet_documents(
     batch_size: int = DEFAULT_PARQUET_BATCH_SIZE,
     max_rows: int | None = None,
     max_files: int | None = None,
-) -> Iterator[RawDocument]:
+) -> Generator[RawDocument, None, None]:
     """Stream `RawDocument` records from Parquet files for `ByteShardBuilder`."""
     gen = iter_parquet_rows(
         paths,

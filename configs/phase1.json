@@ -1,0 +1,49 @@
+{
+  "run_name": "mnemos-p1-ngram-1m",
+  "seed": 1337,
+  "total_bytes": null,
+  "epochs": null,
+  "max_steps": null,
+  "batch_size": 256,
+  "context_len": 8,
+  "lr": 0.003,
+  "min_lr_ratio": 0.1,
+  "warmup_frac": 0.05,
+  "beta1": 0.9,
+  "beta2": 0.95,
+  "weight_decay": 0.1,
+  "grad_clip": 1.0,
+  "z_loss_weight": 0.0001,
+  "log_every_steps": 50,
+  "eval_every_steps": 1000,
+  "checkpoint_every_steps": 5000,
+  "keep_last_checkpoints": null,
+  "compile_model": false,
+  "deterministic": false,
+  "window_chunk_len": 1,
+  "model": {
+    "vocab_size": 256,
+    "context_len": 8,
+    "embed_dim": 64,
+    "hidden_dims": [
+      1024,
+      512
+    ],
+    "use_bias": true,
+    "bigram_smoothing": 1.0
+  },
+  "monitor": {
+    "enabled": false,
+    "save_png": true,
+    "png_dpi": 160,
+    "update_every_steps": 10,
+    "min_refresh_sec": 0.25,
+    "ema_alpha": 0.08,
+    "max_points": null,
+    "window_title": "MNEMOS — Training Telemetry",
+    "figsize": [
+      12.5,
+      7.5
+    ]
+  }
+}

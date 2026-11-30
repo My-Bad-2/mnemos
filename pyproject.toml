@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mnemos"
 version = "0.1.0"
-description = "MNEMOS Phase 1: byte-level sharding, n-gram/MLP learners, canonical BPB eval."
+description = "MNEMOS: tokenizer-free byte-level sharding, Phase 1/2 models, delta-rule fast weights, and BPB evaluation."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
@@ -67,6 +67,7 @@ dev = [
     "ruff>=0.8",
     "basedpyright>=1.22",
     "pre-commit>=4.0",
+    "setuptools>=84.2.1",
 ]
 
 [project.scripts]
@@ -77,6 +78,8 @@ mnemos-eval = "mnemos.cli.eval:main"          # Canonical held-out BPB evaluator
 mnemos-monitor = "mnemos.cli.monitor:main"    # Standalone live Matplotlib watcher for metrics.jsonl
 mnemos-download = "mnemos.cli.download:main"  # Dataset downloader (HF, Kaggle, direct URL)
 mnemos-generate = "mnemos.cli.generate:main"  # Autoregressive byte-level UTF-8 text generation
+mnemos-train-p2 = "mnemos.cli.train_p2:main"  # Train Phase 2 fast-weight mixer (25.4M)
+mnemos-eval-p2 = "mnemos.cli.eval_p2:main"    # Canonical Phase 2 gate evaluator
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mnemos"]
@@ -143,12 +146,13 @@ indent-style = "space"
 docstring-code-format = true
 
 [tool.basedpyright]
-pythonVersion = "3.12"
+pythonVersion = "3.14"
 typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"
 include = ["src", "tests"]
 exclude = ["checkpoints", "golden", "data", "runs", ".venv"]
+extraPaths = ["src", "/usr/lib/python3.14/site-packages"]
 reportMissingTypeStubs = false
 reportUnknownMemberType = false
 reportUnknownVariableType = false

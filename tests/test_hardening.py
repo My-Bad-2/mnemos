@@ -621,6 +621,7 @@ def test_monitor_high_frequency_burst_decimation_preserves_bounds(tmp_path: Path
                     step_ms=2.0,
                 )
             )
+        assert cfg.max_points is not None
         assert mon.train_points <= cfg.max_points
         assert max(mon._t_gnorm_raw) == 42.0  # Min-max decimation preserved the spike
     elapsed = time.perf_counter() - t0

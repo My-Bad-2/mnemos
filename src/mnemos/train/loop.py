@@ -406,14 +406,29 @@ def train_phase1(
             )
             return out.total_loss, out.ce_loss, out.z_loss, out.bpb
 
-        loss_step_fn = compile_step(
-            _forward_and_loss_u8 if use_cuda_graph else _forward_and_loss,
-            spec,
-            enable=cfg.compile_model,
-            fullgraph=True,
-            dynamic=False,
+        loss_step_u8_fn = (
+            compile_step(
+                _forward_and_loss_u8,
+                spec,
+                enable=cfg.compile_model,
+                fullgraph=True,
+                dynamic=False,
+            )
+            if use_cuda_graph
+            else None
         )
-        refs["loss_step_fn"] = loss_step_fn
+        loss_step_fn = (
+            None
+            if use_cuda_graph
+            else compile_step(
+                _forward_and_loss,
+                spec,
+                enable=cfg.compile_model,
+                fullgraph=True,
+                dynamic=False,
+            )
+        )
+        refs["loss_step_fn"] = loss_step_u8_fn if use_cuda_graph else loss_step_fn
 
         metrics_path = out_dir / "metrics.jsonl"
         curve_png = out_dir / "training_curve.png" if cfg.monitor.save_png else None
@@ -469,6 +484,7 @@ def train_phase1(
             params = list(raw_model.parameters())
 
             if use_cuda_graph:
+                assert loss_step_u8_fn is not None
                 static_raw_u8 = torch.zeros(loader.raw_batch_shape, device=dev, dtype=torch.uint8)
                 saved_params = [p.detach().clone() for p in params]
                 saved_opt_tensors = {
@@ -485,7 +501,7 @@ def train_phase1(
                         optimizer.zero_grad(set_to_none=False)
                         amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
                         with amp_ctx:
-                            tot, _ce, _zl, _bpb = loss_step_fn(static_raw_u8)
+                            tot, _ce, _zl, _bpb = loss_step_u8_fn(static_raw_u8)
                         tot.backward()
                         torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
                         optimizer.step()
@@ -510,7 +526,7 @@ def train_phase1(
                 with torch.cuda.graph(cuda_graph, stream=capture_stream):
                     amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
                     with amp_ctx:
-                        tot, graph_ce, graph_zl, graph_bpb = loss_step_fn(static_raw_u8)
+                        tot, graph_ce, graph_zl, graph_bpb = loss_step_u8_fn(static_raw_u8)
                     tot.backward()
                     graph_gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
                     optimizer.step()
@@ -557,6 +573,7 @@ def train_phase1(
                     assert graph_gn is not None
                     ce_loss, z_loss, bpb_t, grad_norm_t = graph_ce, graph_zl, graph_bpb, graph_gn
                 else:
+                    assert loss_step_fn is not None
                     batch = loader.next_batch()
                     assert batch is not None
                     batch_bytes = batch.num_bytes
@@ -593,7 +610,11 @@ def train_phase1(
                     interval_bytes = 0
                     interval_steps = 0
 
+                ran_maintenance = False
+                pause_t0 = time.perf_counter()
+
                 if step % cfg.eval_every_steps == 0 and (end_step is None or step < end_step):
+                    ran_maintenance = True
                     val_res = evaluate_mlp_bpb(
                         raw_model,
                         val_corpus,
@@ -626,6 +647,7 @@ def train_phase1(
                         )
 
                 if step % cfg.checkpoint_every_steps == 0 and (end_step is None or step < end_step):
+                    ran_maintenance = True
                     save_phase1_checkpoint(
                         ckpt_root / f"step_{step:07d}",
                         model=raw_model,
@@ -637,6 +659,9 @@ def train_phase1(
                         wall_time_s=logger.elapsed_s,
                     )
                     _prune_step_checkpoints(ckpt_root, cfg.keep_last_checkpoints)
+
+                if ran_maintenance:
+                    interval_t0 += time.perf_counter() - pause_t0
 
             scope.raise_if_stopped()
             completed_step = step
@@ -686,7 +711,7 @@ def train_phase1(
                 with suppress(Exception):
                     cuda_graph.reset()
             del cuda_graph, static_raw_u8, graph_ce, graph_zl, graph_bpb, graph_gn
-            del raw_model, optimizer, loader, loss_step_fn
+            del raw_model, optimizer, loader, loss_step_u8_fn, loss_step_fn
 
     report_tmp = out_dir / "gate_report.json.tmp"
     try:

@@ -63,7 +63,7 @@ def _iter_input_files(paths: Sequence[Path], *, max_files: int | None = None) ->
 
 def _iter_jsonl_lines(path: Path) -> Iterator[str]:
     if path.name.endswith(".jsonl.zst"):
-        import zstandard as zstd
+        import zstandard as zstd  # type: ignore[import-not-found]
 
         with (
             path.open("rb") as raw_fh,

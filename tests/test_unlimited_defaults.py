@@ -443,3 +443,43 @@ def test_invalid_limit_flags_fail_fast(tmp_path: Path) -> None:
         monitor_cli_main(["--log", str(tmp_path / "m.jsonl"), "--once", "--no-gui", "--max-points", "0"])
     with pytest.raises(ValueError, match="max_bytes"):
         generate_cli_main(["--checkpoint", str(tmp_path), "--max-bytes", "-1", "--device", "cpu"])
+
+
+@pytest.mark.bpb
+def test_phase2_unlimited_defaults_and_cli_flags(tmp_path: Path) -> None:
+    import inspect
+
+    from mnemos.cli.eval_p2 import build_parser as build_eval_p2_parser
+    from mnemos.cli.train_p2 import build_parser as build_train_p2_parser
+    from mnemos.config import Phase2TrainConfig
+    from mnemos.train.probes import evaluate_memory_utilization
+
+    p2_cfg = Phase2TrainConfig()
+    assert p2_cfg.total_bytes is None
+    assert p2_cfg.epochs is None
+    assert p2_cfg.max_steps is None
+    assert p2_cfg.keep_last_checkpoints is None
+    assert p2_cfg.total_steps is None
+    assert p2_cfg.warmup_steps == 0
+    assert p2_cfg.monitor.max_points is None
+
+    train_p2_args = build_train_p2_parser().parse_args(
+        ["--shard-dir", str(tmp_path), "--output-dir", str(tmp_path / "out")]
+    )
+    assert train_p2_args.total_bytes is None
+    assert train_p2_args.epochs is None
+    assert train_p2_args.max_steps is None
+    assert train_p2_args.val_max_bytes is None
+    assert train_p2_args.keep_last_checkpoints is None
+    assert train_p2_args.max_points is None
+
+    eval_p2_args = build_eval_p2_parser().parse_args(
+        ["--shard-dir", str(tmp_path), "--checkpoint", str(tmp_path)]
+    )
+    assert eval_p2_args.max_bytes is None
+    assert eval_p2_args.max_sequences is None
+
+    sig = inspect.signature(evaluate_memory_utilization)
+    assert sig.parameters["early_range"].default is None
+    assert sig.parameters["late_range"].default is None
+    assert sig.parameters["max_sequences"].default is None

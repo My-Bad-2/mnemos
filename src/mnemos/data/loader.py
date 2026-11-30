@@ -28,7 +28,7 @@ import torch
 from mnemos.data.sharding import close_memmap, read_shard_index
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
     from types import TracebackType
     from typing import Any
 
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 _LOADER_STATE_VERSION: int = 1
 
 
-def _clone_rng_state(state: dict[str, Any]) -> dict[str, Any]:
+def _clone_rng_state(state: Mapping[str, Any]) -> dict[str, Any]:
     """Copy a NumPy PCG64 bit-generator state dict without heavyweight deepcopy."""
     inner = state.get("state")
     cloned = dict(state)
@@ -186,6 +186,10 @@ class ShardCorpus:
 
     def _read_spanning_window(self, global_start: int, window_bytes: int, dest: np.ndarray) -> None:
         """Stitch a rare window that crosses one or more shard boundaries."""
+        self.copy_span(global_start, window_bytes, dest)
+
+    def copy_span(self, global_start: int, window_bytes: int, dest: np.ndarray) -> None:
+        """Copy `window_bytes` starting at `global_start` into `dest` without allocations."""
         remaining = window_bytes
         written = 0
         pos = global_start
@@ -243,6 +247,19 @@ class ShardCorpus:
 
         shard_ids = np.searchsorted(self._cum_bytes[1:], starts, side="right")
         local_starts = starts - self._cum_bytes[shard_ids]
+
+        # Contiguous-slice loop avoids argsort + fancy-index matrix allocation for small/chunked reads
+        if batch_size <= 256:
+            shards = self._shards
+            for r in range(batch_size):
+                s_idx = int(shard_ids[r])
+                loc = int(local_starts[r])
+                shard = shards[s_idx]
+                if loc + window_bytes <= shard.shape[0]:
+                    buf[r] = shard[loc : loc + window_bytes]
+                else:
+                    self.copy_span(int(starts[r]), window_bytes, buf[r])
+            return buf
 
         # Single argsort groups all rows by shard without np.unique or repeated full scans.
         order = np.argsort(shard_ids, kind="stable")

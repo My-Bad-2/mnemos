@@ -84,6 +84,7 @@ def test_live_monitor_headless_ingests_decimates_and_saves_valid_png(tmp_path: P
                 )
 
         # Stride-2 decimation must keep buffer bounded <= max_points
+        assert cfg.max_points is not None
         assert monitor.train_points <= cfg.max_points
         assert monitor.eval_points == 5
 

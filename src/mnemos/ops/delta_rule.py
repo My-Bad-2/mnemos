@@ -15,13 +15,19 @@ Copyright [2026] [Yash Verma]
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 DeltaRuleMode = Literal["auto", "chunkwise", "recurrent"]
+
+_COMPILED_SCAN_CACHE: dict[tuple[bool, int], Callable[..., tuple[Tensor, Tensor]]] = {}
 
 
 def _state_dtype(x_dtype: torch.dtype) -> torch.dtype:
@@ -185,6 +191,67 @@ def delta_rule_recurrent(
     return out.to(orig_dtype), s
 
 
+def _scan_chunk_no_reset(
+    s: Tensor,
+    qc: Tensor,
+    kc: Tensor,
+    vc: Tensor,
+    ac: Tensor,
+    ec: Tensor,
+    wc: Tensor,
+) -> tuple[Tensor, Tensor]:
+    outputs: list[Tensor] = []
+    steps = qc.shape[2]
+    rhs_all = wc * vc
+    for idx in range(steps):
+        s_dec = s * ac[:, :, idx, None, :]
+        k_t = kc[:, :, idx]
+        recall = torch.matmul(s_dec, k_t.unsqueeze(-1)).squeeze(-1)
+        delta = rhs_all[:, :, idx] - ec[:, :, idx] * recall
+        s = s_dec + delta.unsqueeze(-1) * k_t.unsqueeze(-2)
+        outputs.append(torch.matmul(s, qc[:, :, idx].unsqueeze(-1)).squeeze(-1))
+    return torch.stack(outputs, dim=-2), s
+
+
+def _scan_chunk_with_reset(
+    s: Tensor,
+    qc: Tensor,
+    kc: Tensor,
+    vc: Tensor,
+    ac: Tensor,
+    ec: Tensor,
+    wc: Tensor,
+    rc: Tensor,
+) -> tuple[Tensor, Tensor]:
+    outputs: list[Tensor] = []
+    steps = qc.shape[2]
+    rhs_all = wc * vc
+    for idx in range(steps):
+        s = torch.where(rc[:, None, idx, None, None], 0.0, s)
+        s_dec = s * ac[:, :, idx, None, :]
+        k_t = kc[:, :, idx]
+        recall = torch.matmul(s_dec, k_t.unsqueeze(-1)).squeeze(-1)
+        delta = rhs_all[:, :, idx] - ec[:, :, idx] * recall
+        s = s_dec + delta.unsqueeze(-1) * k_t.unsqueeze(-2)
+        outputs.append(torch.matmul(s, qc[:, :, idx].unsqueeze(-1)).squeeze(-1))
+    return torch.stack(outputs, dim=-2), s
+
+
+def _get_compiled_scan(with_reset: bool, steps: int) -> Callable[..., tuple[Tensor, Tensor]]:
+    key = (with_reset, steps)
+    cached = _COMPILED_SCAN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    target = _scan_chunk_with_reset if with_reset else _scan_chunk_no_reset
+
+    def _chunk_fn(*args: Tensor) -> tuple[Tensor, Tensor]:
+        return target(*args)
+
+    compiled = torch.compile(_chunk_fn, fullgraph=True, dynamic=None)
+    _COMPILED_SCAN_CACHE[key] = compiled
+    return compiled
+
+
 def delta_rule_chunkwise(
     q: Tensor,
     k: Tensor,
@@ -197,12 +264,10 @@ def delta_rule_chunkwise(
     reset_mask: Tensor | None = None,
     chunk_size: int = 32,
 ) -> tuple[Tensor, Tensor]:
-    """Chunkwise parallel WY form of Delta Rule.
+    """Chunked scan of the Delta Rule with per-chunk activation checkpointing.
 
-    Supports both per-channel `e` `(B, H, T, D)` and scalar-per-head `e` `(B, H, T, 1)` (4-D
-    triangular solve fast path), keeps state `S` in f32 (f64 for gradcheck), isolates segment
-    cumulative log-decays across `reset_mask` boundaries, and shares a single lower-triangular
-    decay tensor between `a_mat` and `m_mat`.
+    Fuses intra-chunk steps under `torch.compile` on CUDA so no 5-D `(B, H, D, C, C)`
+    tensors are ever materialized, while accumulating state `S` in f32 (f64 for gradcheck).
     """
     if chunk_size <= 0:
         msg = f"chunk_size must be positive, got {chunk_size}."
@@ -213,7 +278,7 @@ def delta_rule_chunkwise(
     s_dtype = _state_dtype(orig_dtype)
     scalar_erase = e.shape[-1] == 1
 
-    c = min(chunk_size, t)
+    c = min(chunk_size, 32, t)
     pad = (c - (t % c)) % c
 
     q_f, k_f, v_f = q.to(s_dtype), k.to(s_dtype), v.to(s_dtype)
@@ -232,57 +297,13 @@ def delta_rule_chunkwise(
             reset_mask = F.pad(reset_mask, (0, pad), value=False)
 
     num_chunks = (t + pad) // c
-    tril_mask = torch.ones((c, c), device=q.device, dtype=torch.bool).tril(diagonal=0)
-    strict_tril_mask = torch.ones((c, c), device=q.device, dtype=torch.bool).tril(diagonal=-1)
-    eye_c = torch.eye(c, device=q.device, dtype=s_dtype)
-
-    # Vectorize chunk reshape & log-decay preparation across all N chunks simultaneously
     q_chunks = q_f.view(b, h, num_chunks, c, d)
     k_chunks = k_f.view(b, h, num_chunks, c, d)
     v_chunks = v_f.view(b, h, num_chunks, c, d)
     a_chunks = a_f.view(b, h, num_chunks, c, d)
     e_chunks = e_f.view(b, h, num_chunks, c, 1 if scalar_erase else d)
     w_chunks = w_f.view(b, h, num_chunks, c, d)
-
-    log_a = torch.log(a_chunks.clamp_min(1e-12))
-
-    mask_tril_base = tril_mask[None, None, :, :]
-    mask_strict_base = strict_tril_mask[None, None, :, :]
-    if reset_mask is not None:
-        r_chunks = reset_mask.view(b, num_chunks, c)
-        seg_all = r_chunks.to(torch.int32).cumsum(dim=-1)  # (B, N, C)
-        same_seg_all = seg_all.unsqueeze(-1).eq(seg_all.unsqueeze(-2))  # (B, N, C, C)
-        mask_tril_all = mask_tril_base & same_seg_all  # (B, N, C, C)
-        mask_strict_all = mask_strict_base & same_seg_all  # (B, N, C, C)
-        # Per-segment isolated log-decay sum prevents cross-reset mantissa drift
-        g_all = torch.einsum("bnij,bhnjd->bhnid", mask_tril_all.to(s_dtype), log_a)
-        from_s0_all = seg_all.eq(0)  # (B, N, C)
-        end_seg_all = seg_all[:, :, -1]  # (B, N)
-        s0_alive_all = end_seg_all.eq(0)  # (B, N)
-        upd_alive_all = seg_all.eq(end_seg_all.unsqueeze(-1))  # (B, N, C)
-    else:
-        g_all = log_a.cumsum(dim=-2)  # (B, H, N, C, D)
-        mask_tril_all = None
-        mask_strict_all = None
-        from_s0_all = None
-        s0_alive_all = None
-        upd_alive_all = None
-
-    gamma_all = torch.exp(g_all)  # (B, H, N, C, D)
-    g_end_all = g_all[:, :, :, -1:, :]  # (B, H, N, 1, D)
-    k_end_all = k_chunks * torch.exp((g_end_all - g_all).clamp_max(0.0))
-
-    if from_s0_all is not None:
-        k_scaled_all = torch.where(from_s0_all[:, None, :, :, None], k_chunks * gamma_all, 0.0)
-        q_scaled_all = torch.where(from_s0_all[:, None, :, :, None], q_chunks * gamma_all, 0.0)
-    else:
-        k_scaled_all = k_chunks * gamma_all
-        q_scaled_all = q_chunks * gamma_all
-
-    if upd_alive_all is not None:
-        k_end_all = torch.where(upd_alive_all[:, None, :, :, None], k_end_all, 0.0)
-
-    rhs_base_all = w_chunks * v_chunks
+    r_chunks = reset_mask.view(b, num_chunks, c) if reset_mask is not None else None
 
     s = (
         initial_state.to(s_dtype)
@@ -290,66 +311,66 @@ def delta_rule_chunkwise(
         else torch.zeros((b, h, d, d), device=q.device, dtype=s_dtype)
     )
 
+    use_compiled_cuda = (
+        c >= 8
+        and q.device.type == "cuda"
+        and s_dtype != torch.float64
+        and not torch.compiler.is_dynamo_compiling()
+    )
+    scan_with_reset = (
+        _get_compiled_scan(True, c) if use_compiled_cuda else _scan_chunk_with_reset
+    )
+    scan_no_reset = _get_compiled_scan(False, c) if use_compiled_cuda else _scan_chunk_no_reset
+
+    needs_ckpt = (
+        torch.is_grad_enabled()
+        and s_dtype != torch.float64
+        and num_chunks > 1
+        and not torch.compiler.is_dynamo_compiling()
+        and any(t_.requires_grad for t_ in (q_f, k_f, v_f, a_f, e_f, w_f, s))
+    )
+
     out_chunks: list[Tensor] = []
     for chunk_idx in range(num_chunks):
         qc = q_chunks[:, :, chunk_idx]
         kc = k_chunks[:, :, chunk_idx]
+        vc = v_chunks[:, :, chunk_idx]
+        ac = a_chunks[:, :, chunk_idx]
         ec = e_chunks[:, :, chunk_idx]
-        gc = g_all[:, :, chunk_idx]
-        k_scaled = k_scaled_all[:, :, chunk_idx]
-        q_scaled = q_scaled_all[:, :, chunk_idx]
-        rhs_base = rhs_base_all[:, :, chunk_idx]
-
-        # Single lower-triangular decay tensor shared by a_mat and m_mat (50% less 5-D memory)
-        diff = (gc.unsqueeze(-2) - gc.unsqueeze(-3)).clamp_max(0.0)  # (B, H, C, C, D)
-        exp_diff = torch.exp(diff)
-
-        if mask_tril_all is not None and mask_strict_all is not None:
-            mask_tril = mask_tril_all[:, chunk_idx, None, :, :]
-            mask_strict = mask_strict_all[:, chunk_idx, None, :, :]
+        wc = w_chunks[:, :, chunk_idx]
+        if r_chunks is not None:
+            rc = r_chunks[:, chunk_idx]
+            if needs_ckpt:
+                o_c, s = checkpoint(
+                    scan_with_reset,
+                    s,
+                    qc,
+                    kc,
+                    vc,
+                    ac,
+                    ec,
+                    wc,
+                    rc,
+                    use_reentrant=False,
+                )
+            else:
+                o_c, s = scan_with_reset(s, qc, kc, vc, ac, ec, wc, rc)
         else:
-            mask_tril = mask_tril_base
-            mask_strict = mask_strict_base
-
-        decay_tril = torch.where(mask_tril.unsqueeze(-1), exp_diff, 0.0)
-        a_gram = torch.einsum("bhijd,bhid,bhjd->bhij", decay_tril, kc, kc)
-        a_mat = torch.where(mask_strict, a_gram, 0.0)
-        m_mat = torch.einsum("bhijd,bhid,bhjd->bhij", decay_tril, qc, kc)
-
-        # Parallel recall from chunk-start state S_0
-        r0 = torch.einsum("bhvd,bhcd->bhcv", s, k_scaled)
-        rhs = rhs_base - ec * r0  # (B, H, C, D)
-
-        if scalar_erase:
-            # 4-D solve path: (B, H, C, C) instead of (B, H, D, C, C)
-            e_s = ec.squeeze(-1)  # (B, H, C)
-            l_mat = eye_c[None, None, :, :] + e_s.unsqueeze(-1) * a_mat
-            delta = torch.linalg.solve_triangular(l_mat, rhs, upper=False, unitriangular=True)
-        else:
-            e_t = ec.transpose(-1, -2)  # (B, H, D, C)
-            l_mat = eye_c[None, None, None, :, :] + e_t.unsqueeze(-1) * a_mat.unsqueeze(-3)
-            delta_t = torch.linalg.solve_triangular(
-                l_mat,
-                rhs.transpose(-1, -2).unsqueeze(-1),
-                upper=False,
-                unitriangular=True,
-            ).squeeze(-1)
-            delta = delta_t.transpose(-1, -2)
-
-        o_c = torch.einsum("bhvd,bhcd->bhcv", s, q_scaled) + torch.einsum(
-            "bhij,bhjv->bhiv", m_mat, delta
-        )
+            if needs_ckpt:
+                o_c, s = checkpoint(
+                    scan_no_reset,
+                    s,
+                    qc,
+                    kc,
+                    vc,
+                    ac,
+                    ec,
+                    wc,
+                    use_reentrant=False,
+                )
+            else:
+                o_c, s = scan_no_reset(s, qc, kc, vc, ac, ec, wc)
         out_chunks.append(o_c)
-
-        g_end = g_end_all[:, :, chunk_idx]
-        if s0_alive_all is not None:
-            s_carried = torch.where(
-                s0_alive_all[:, chunk_idx, None, None, None], s * torch.exp(g_end), 0.0
-            )
-        else:
-            s_carried = s * torch.exp(g_end)
-
-        s = s_carried + torch.einsum("bhcv,bhcd->bhvd", delta, k_end_all[:, :, chunk_idx])
 
     out = torch.cat(out_chunks, dim=-2)
     if pad > 0:

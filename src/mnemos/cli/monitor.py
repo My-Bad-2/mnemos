@@ -21,8 +21,8 @@ from typing import TYPE_CHECKING
 
 from mnemos.config import MonitorConfig
 from mnemos.runtime import ResourceScope, SignalInterrupt
-from mnemos.train.logger import JsonlMetricTailer
-from mnemos.train.monitor import LiveTrainingMonitor
+from mnemos.viz.dashboard import LiveTrainingMonitor
+from mnemos.viz.logger import JsonlMetricTailer
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

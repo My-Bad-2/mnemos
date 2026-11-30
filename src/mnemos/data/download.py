@@ -31,7 +31,7 @@ import zipfile
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
 import requests
@@ -390,7 +390,7 @@ def safe_extract_archive(
         extracted.append(target)
 
     elif lower.endswith(".zst"):
-        import zstandard as zstd
+        import zstandard as zstd  # type: ignore[import-not-found]
 
         out_name = sanitize_filename(archive_path.name[:-4], fallback="payload")
         target = _safe_member_dest(dest_dir, out_name)
@@ -482,12 +482,20 @@ def _prepare_target_dir(out_dir: Path | None, dir_name: str, *, overwrite: bool)
     return base_dir, target_dir
 
 
+class HttpSessionLike(Protocol):
+    """Minimal HTTP session protocol implemented by `requests.Session` and test stubs."""
+
+    def get(self, url: str, **kwargs: Any) -> Any: ...
+
+    def close(self) -> Any: ...
+
+
 def stream_http_download(
     url: str,
     dest_path: Path,
     *,
     scope: ResourceScope,
-    session: requests.Session | None = None,
+    session: HttpSessionLike | None = None,
     headers: dict[str, str] | None = None,
     params: dict[str, str] | None = None,
     auth: tuple[str, str] | None = None,

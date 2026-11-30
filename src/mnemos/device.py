@@ -20,7 +20,7 @@ import os
 import random
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import torch
@@ -147,9 +147,9 @@ def configure_backend(
         torch.set_float32_matmul_precision("high" if use_tf32 else "highest")
         if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
             torch.backends.cuda.matmul.fp32_precision = "tf32" if use_tf32 else "ieee"
-            if torch.backends.cudnn.is_available() and hasattr(torch.backends.cudnn, "conv"):
-                conv_mod = torch.backends.cudnn.conv
-                if hasattr(conv_mod, "fp32_precision"):
+            if torch.backends.cudnn.is_available():
+                conv_mod = getattr(torch.backends.cudnn, "conv", None)
+                if conv_mod is not None and hasattr(conv_mod, "fp32_precision"):
                     conv_mod.fp32_precision = "tf32" if use_tf32 else "ieee"
         else:
             torch.backends.cuda.matmul.allow_tf32 = use_tf32
@@ -259,17 +259,23 @@ def compile_step[F: Callable[..., Any]](
         return fn
 
     if spec.backend == "tpu":
-        return torch.compile(
-            fn,
-            backend="tpu",
-            fullgraph=fullgraph,
-            dynamic=dynamic,
+        return cast(
+            "F",
+            torch.compile(
+                fn,
+                backend="tpu",
+                fullgraph=fullgraph,
+                dynamic=dynamic,
+            ),
         )
 
-    return torch.compile(
-        fn,
-        fullgraph=fullgraph,
-        dynamic=dynamic,
+    return cast(
+        "F",
+        torch.compile(
+            fn,
+            fullgraph=fullgraph,
+            dynamic=dynamic,
+        ),
     )
 
 
