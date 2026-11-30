@@ -315,20 +315,35 @@ def _get_compiled_scan(with_reset: bool, steps: int) -> Callable[..., tuple[Tens
     return compiled
 
 
-def _exact_unit_tril_inv(n_mat: Tensor, eye: Tensor) -> Tensor:
-    """Compute `(I + N)^{-1}` exactly in `ceil(log2(C))` matrix squarings for strictly lower `N`."""
+def _exact_unit_tril_inv(n_mat: Tensor) -> Tensor:
+    """Compute `(I + N)^{-1}` via block-recursive Schur complement (`||inv|| ~ O(1)`)."""
     c = n_mat.shape[-1]
-    inv = eye - n_mat
     if c <= 1:
-        return inv
-    power = torch.matmul(n_mat, n_mat)
-    step = 2
-    while step < c:
-        inv = torch.matmul(inv, eye + power)
-        step *= 2
-        if step < c:
-            power = torch.matmul(power, power)
-    return inv
+        return torch.ones_like(n_mat)
+
+    p = 1 << (c - 1).bit_length()
+    pad = p - c
+    n_p = F.pad(n_mat, (0, pad, 0, pad), value=0.0) if pad > 0 else n_mat
+    batch = n_p.shape[:-2]
+    d_inv = torch.ones((*batch, p, 1, 1), device=n_p.device, dtype=n_p.dtype)
+
+    m = 1
+    while m < p:
+        g = p // (2 * m)
+        inv_11 = d_inv[..., 0::2, :, :]
+        inv_22 = d_inv[..., 1::2, :, :]
+        n_blk = n_p.view(*batch, g, 2, m, g, 2, m)
+        n_diag = torch.diagonal(n_blk, dim1=-6, dim2=-3)
+        l_21 = n_diag[..., 1, :, 0, :, :].movedim(-1, -3)
+        off = -l_21 if m == 1 else -torch.matmul(torch.matmul(inv_22, l_21), inv_11)
+        zeros = torch.zeros_like(inv_11)
+        top = torch.cat((inv_11, zeros), dim=-1)
+        bot = torch.cat((off, inv_22), dim=-1)
+        d_inv = torch.cat((top, bot), dim=-2)
+        m *= 2
+
+    inv = d_inv.squeeze(-3)
+    return inv[..., :c, :c] if pad > 0 else inv
 
 
 def _wy_scalar_core(
@@ -342,7 +357,6 @@ def _wy_scalar_core(
     r_c: Tensor | None,
     tril: Tensor,
     strict: Tensor,
-    eye: Tensor,
     *,
     mat_dtype: torch.dtype,
 ) -> tuple[Tensor, Tensor]:
@@ -379,7 +393,7 @@ def _wy_scalar_core(
 
     n_mat = e_c.to(s_dtype) * torch.where(m_strict, decay * kk, 0.0)
     m_mat = (decay * qk).to(mat_dtype)
-    l_inv = _exact_unit_tril_inv(n_mat, eye).to(mat_dtype)
+    l_inv = _exact_unit_tril_inv(n_mat).to(mat_dtype)
 
     gamma = torch.exp(g).unsqueeze(-1)  # (B, H, N, C, 1)
     k_f = k_c.to(s_dtype)
@@ -439,7 +453,6 @@ def _get_compiled_wy(
         r_c: Tensor | None,
         tril: Tensor,
         strict: Tensor,
-        eye: Tensor,
     ) -> tuple[Tensor, Tensor]:
         return _wy_scalar_core(
             q_c,
@@ -452,7 +465,6 @@ def _get_compiled_wy(
             r_c,
             tril,
             strict,
-            eye,
             mat_dtype=mat_dtype,
         )
 
@@ -509,12 +521,11 @@ def _delta_rule_wy_scalar(
     )
     tril = torch.ones((c, c), device=q.device, dtype=torch.bool).tril(diagonal=0)
     strict = torch.ones((c, c), device=q.device, dtype=torch.bool).tril(diagonal=-1)
-    eye = torch.eye(c, device=q.device, dtype=s_dtype)
 
     if s_dtype == torch.float64:
         mat_dtype = torch.float64
-    elif orig_dtype in (torch.bfloat16, torch.float16) and q.device.type in {"cuda", "tpu"}:
-        mat_dtype = orig_dtype
+    elif orig_dtype == torch.bfloat16 and q.device.type in {"cuda", "tpu"}:
+        mat_dtype = torch.bfloat16
     else:
         mat_dtype = s_dtype
 
@@ -526,7 +537,7 @@ def _delta_rule_wy_scalar(
     )
     if use_compiled_cuda:
         wy_fn = _get_compiled_wy(r_c is not None, mat_dtype, c)
-        out, s = wy_fn(q_c, k_c, v_c, a_c, e_c, w_c, s0, r_c, tril, strict, eye)
+        out, s = wy_fn(q_c, k_c, v_c, a_c, e_c, w_c, s0, r_c, tril, strict)
     else:
         out, s = _wy_scalar_core(
             q_c,
@@ -539,7 +550,6 @@ def _delta_rule_wy_scalar(
             r_c,
             tril,
             strict,
-            eye,
             mat_dtype=mat_dtype,
         )
 

@@ -260,3 +260,56 @@ def test_scalar_ae_cuda_fla_and_varlen_parity() -> None:
     assert ((s_fla.float() - s_ref).norm() / s_ref.norm().clamp_min(1e-6)).item() < 2e-2
     (o_fla.float().sum() + 0.1 * s_fla.float().sum()).backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in (q, k, v, a, e, w))
+
+
+@pytest.mark.eng
+def test_scalar_wy_repeated_tokens_numerical_stability(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mnemos.config import Phase2ModelConfig
+    from mnemos.models.mixer_lm import MnemosMixerLM
+    from mnemos.ops.delta_rule import _exact_unit_tril_inv
+
+    # 1. Verify Schur triangular inverse stays O(1)-accurate for repeated keys with e > 1
+    c = 32
+    eye = torch.eye(c, dtype=torch.float32)
+    idx = torch.arange(c)
+    diff = (idx[:, None] - idx[None, :]).clamp_min(0).float()
+    for e_val in (1.0, 1.5, 1.95):
+        n_mat = torch.where(idx[:, None] > idx[None, :], e_val * (0.98**diff), 0.0)
+        inv_schur = _exact_unit_tril_inv(n_mat)
+        inv_ref = torch.linalg.solve_triangular(eye + n_mat, eye, upper=False, unitriangular=True)
+        assert (inv_schur - inv_ref).abs().max().item() < 1e-4
+
+    # 2. Verify full WY chunkwise matches recurrent on 48 identical tokens with e=1.5
+    b, h, t, d = 1, 2, 48, 8
+    q = F.normalize(torch.ones(b, h, t, d), dim=-1).requires_grad_(True)
+    k = F.normalize(torch.ones(b, h, t, d), dim=-1).requires_grad_(True)
+    v = torch.ones(b, h, t, d, requires_grad=True)
+    a = torch.full((b, h, t, 1), 0.98, requires_grad=True)
+    e = torch.full((b, h, t, 1), 1.5, requires_grad=True)
+    w = torch.full((b, h, t, d), 0.5, requires_grad=True)
+    o_ref, s_ref = delta_rule_recurrent(q, k, v, a, e, w)
+    o_wy, s_wy = delta_rule_chunkwise(q, k, v, a, e, w, chunk_size=32)
+    assert (o_wy - o_ref).abs().max().item() < 1e-4
+    assert (s_wy - s_ref).abs().max().item() < 1e-4
+    (o_wy.sum() + 0.1 * s_wy.sum()).backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in (q, k, v, a, e, w))
+
+    # 3. Verify CUDA pure-PyTorch WY (no FLA) stays finite on 100 consecutive spaces under bf16 & fp16
+    if not torch.cuda.is_available():
+        return
+    dev = torch.device("cuda")
+    ids = torch.full((2, 128), 32, device=dev, dtype=torch.long)
+    ids[:, 0] = 256
+    tgts = ids.clone()
+    rmask = ids == 256
+    monkeypatch.setattr("mnemos.ops.delta_rule._fla_chunk_gated_delta_rule", None)
+    for amp_dtype in (torch.bfloat16, torch.float16):
+        torch.manual_seed(1337)
+        model = MnemosMixerLM(Phase2ModelConfig()).to(dev)
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            out = model.compute_loss(ids, tgts, reset_mask=rmask, z_loss_weight=1e-4)
+        out.total_loss.backward()
+        assert torch.isfinite(out.bpb).all()
+        assert torch.isfinite(out.z_loss).all()
+        gmax = max(p.grad.abs().max().item() for p in model.parameters() if p.grad is not None)
+        assert gmax < 20.0
