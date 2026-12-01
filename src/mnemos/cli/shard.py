@@ -76,6 +76,62 @@ def _iter_jsonl_lines(path: Path) -> Iterator[str]:
             yield from fh
 
 
+_STREAM_TXT_THRESHOLD_BYTES: int = 32 * 1024 * 1024
+_STREAM_TXT_CHUNK_BYTES: int = 16 * 1024 * 1024
+
+
+def _iter_txt_documents(
+    file_path: Path,
+    *,
+    default_source: str,
+    default_license: LicenseClass,
+    default_bucket: DataBucket,
+    default_date: str,
+) -> Iterator[RawDocument]:
+    if file_path.stat().st_size <= _STREAM_TXT_THRESHOLD_BYTES:
+        yield RawDocument(
+            doc_id=file_path.stem,
+            text=file_path.read_text(encoding="utf-8"),
+            source=default_source,
+            license=default_license,
+            url=f"local://{file_path.name}",
+            date=default_date,
+            bucket=default_bucket,
+        )
+        return
+
+    chunk_parts: list[str] = []
+    chunk_bytes = 0
+    part_idx = 0
+    with file_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            chunk_parts.append(line)
+            chunk_bytes += len(line.encode("utf-8"))
+            if chunk_bytes >= _STREAM_TXT_CHUNK_BYTES:
+                yield RawDocument(
+                    doc_id=f"{file_path.stem}-{part_idx:05d}",
+                    text="".join(chunk_parts),
+                    source=default_source,
+                    license=default_license,
+                    url=f"local://{file_path.name}#{part_idx}",
+                    date=default_date,
+                    bucket=default_bucket,
+                )
+                chunk_parts.clear()
+                chunk_bytes = 0
+                part_idx += 1
+    if chunk_parts:
+        yield RawDocument(
+            doc_id=f"{file_path.stem}-{part_idx:05d}",
+            text="".join(chunk_parts),
+            source=default_source,
+            license=default_license,
+            url=f"local://{file_path.name}#{part_idx}",
+            date=default_date,
+            bucket=default_bucket,
+        )
+
+
 def _iter_documents(
     paths: Sequence[Path],
     *,
@@ -90,14 +146,12 @@ def _iter_documents(
     for file_path in _iter_input_files(paths, max_files=max_files):
         suffix = file_path.suffix.lower()
         if suffix == ".txt":
-            yield RawDocument(
-                doc_id=file_path.stem,
-                text=file_path.read_text(encoding="utf-8"),
-                source=default_source,
-                license=default_license,
-                url=f"local://{file_path.name}",
-                date=default_date,
-                bucket=default_bucket,
+            yield from _iter_txt_documents(
+                file_path,
+                default_source=default_source,
+                default_license=default_license,
+                default_bucket=default_bucket,
+                default_date=default_date,
             )
             continue
 

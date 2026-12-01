@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 from mnemos.data.sharding import close_memmap, read_shard_index
+from mnemos.runtime import can_pin_host_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -337,6 +338,8 @@ class ByteWindowLoader:
         device: torch.device | str = "cpu",
         window_chunk_len: int = 1,
         prefetch_batches: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> None:
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
@@ -348,6 +351,8 @@ class ByteWindowLoader:
             raise ValueError(f"window_chunk_len must be >= 1, got {window_chunk_len}.")
         if prefetch_batches < 0:
             raise ValueError(f"prefetch_batches must be >= 0, got {prefetch_batches}.")
+        if world_size < 1 or not (0 <= rank < world_size):
+            raise ValueError(f"Invalid rank/world_size: {rank}/{world_size}.")
 
         window_bytes = context_len + 1
         self._valid_starts: np.ndarray | None = None
@@ -407,13 +412,22 @@ class ByteWindowLoader:
         self.drop_last = drop_last
         self.respect_doc_boundaries = respect_doc_boundaries
         self.device = torch.device(device)
-        self._pin_memory = self.device.type == "cuda"
+        self.rank = rank
+        self.world_size = world_size
         self._read_rows = read_rows
         self._read_cols = read_cols
 
-        self._rng: np.random.Generator = np.random.default_rng(seed)
+        if world_size > 1:
+            seed_seq = np.random.SeedSequence([seed, rank])
+            self._rng = np.random.default_rng(seed_seq)
+        else:
+            self._rng = np.random.default_rng(seed)
         self._consumed_rng_state: dict[str, Any] | None = None
-        self._cursor_pos: int = 0
+        self._cursor_pos: int = (
+            (rank * read_rows * stride) % num_windows
+            if (world_size > 1 and not shuffle and (shuffle if loop is None else loop))
+            else (rank * read_rows * stride if (world_size > 1 and not shuffle) else 0)
+        )
         self._step: int = 0
         self._bytes_seen: int = 0
         self._closed: bool = False
@@ -423,12 +437,20 @@ class ByteWindowLoader:
         self._seq_offsets: np.ndarray = np.arange(read_rows, dtype=np.int64) * stride
         ring_size = (prefetch_batches + 2) if prefetch_batches > 0 else 2
         self._ring_size = ring_size
-        self._host_slots: tuple[Tensor, ...] = tuple(
-            torch.empty((read_rows, read_cols), dtype=torch.uint8).pin_memory()
-            if self._pin_memory
-            else torch.empty((read_rows, read_cols), dtype=torch.uint8)
-            for _ in range(ring_size)
-        )
+        total_pin_bytes = ring_size * read_rows * read_cols
+        want_pin = self.device.type == "cuda" and can_pin_host_bytes(total_pin_bytes)
+        slots: list[Tensor] = []
+        pin_ok = want_pin
+        for _ in range(ring_size):
+            t = torch.empty((read_rows, read_cols), dtype=torch.uint8)
+            if pin_ok:
+                try:
+                    t = t.pin_memory()
+                except RuntimeError:
+                    pin_ok = False
+            slots.append(t)
+        self._pin_memory = pin_ok
+        self._host_slots: tuple[Tensor, ...] = tuple(slots)
         self._host_np_slots: tuple[np.ndarray, ...] = tuple(t.numpy() for t in self._host_slots)
         self._ring_events: tuple[Any, ...] = tuple(
             torch.cuda.Event() if self._pin_memory else None for _ in range(ring_size)
@@ -598,9 +620,17 @@ class ByteWindowLoader:
     def reset(self) -> None:
         """Reset cursor, step counter, and RNG back to initial seed state."""
         self._stop_prefetcher()
-        self._rng = np.random.default_rng(self.seed)
+        self._rng = (
+            np.random.default_rng(np.random.SeedSequence([self.seed, self.rank]))
+            if self.world_size > 1
+            else np.random.default_rng(self.seed)
+        )
         self._consumed_rng_state = None
-        self._cursor_pos = 0
+        self._cursor_pos = (
+            (self.rank * self._read_rows * self.stride) % self.num_windows
+            if (self.world_size > 1 and not self.shuffle and self.loop)
+            else (self.rank * self._read_rows * self.stride if (self.world_size > 1 and not self.shuffle) else 0)
+        )
         self._step = 0
         self._bytes_seen = 0
         if self.prefetch_batches > 0 and not self._closed:
@@ -683,7 +713,7 @@ class ByteWindowLoader:
         if self.loop:
             indices = (cursor_pos + self._seq_offsets) % self.num_windows
             next_cursor = int(
-                (cursor_pos + self._read_rows * self.stride) % self.num_windows
+                (cursor_pos + self._read_rows * self.stride * self.world_size) % self.num_windows
             )
             starts = self._valid_starts[indices] if self._valid_starts is not None else indices
             return starts, next_cursor
@@ -697,7 +727,7 @@ class ByteWindowLoader:
             return None, cursor_pos
 
         indices = cursor_pos + self._seq_offsets[:count]
-        next_cursor = cursor_pos + count * self.stride
+        next_cursor = cursor_pos + count * self.stride * self.world_size
         starts = self._valid_starts[indices] if self._valid_starts is not None else indices
         return starts, next_cursor
 

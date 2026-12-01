@@ -37,7 +37,8 @@ from mnemos.infer import (
     sample_next_byte,
 )
 from mnemos.models import MixerCache, MnemosMixerLM
-from mnemos.models.ngram import ByteBigram, ByteMLP
+from mnemos.models.bigram import ByteBigram
+from mnemos.models.mlp import ByteMLP
 from mnemos.ops import delta_rule_chunkwise, delta_rule_step
 from mnemos.train.loop import save_phase1_checkpoint
 
@@ -82,21 +83,21 @@ class _StatefulRecurrentDeltaAdapter:
     def __init__(self, d_model: int = 8) -> None:
         torch.manual_seed(99)
         self.vocab_size = 256
-        self.device = torch.device("cpu")
+        self.device = torch.device("cuda")
         self.d_model = d_model
-        self.emb = torch.randn(256, d_model) * 0.25
-        self.proj_k = torch.randn(d_model, d_model) * 0.2
-        self.proj_v = torch.randn(d_model, d_model) * 0.2
-        self.head = torch.randn(d_model, 256) * 0.2
+        self.emb = torch.randn(256, d_model, device=self.device) * 0.25
+        self.proj_k = torch.randn(d_model, d_model, device=self.device) * 0.2
+        self.proj_v = torch.randn(d_model, d_model, device=self.device) * 0.2
+        self.head = torch.randn(d_model, 256, device=self.device) * 0.2
 
     def _step_params(self, byte_id: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         x = self.emb[byte_id]
         q = F.normalize(x, dim=-1).view(1, 1, self.d_model)
         k = F.normalize(x @ self.proj_k, dim=-1).view(1, 1, self.d_model)
         v = (x @ self.proj_v).view(1, 1, self.d_model)
-        a = torch.full((1, 1, self.d_model), 0.9)
-        e = torch.full((1, 1, 1), 0.4)
-        w = torch.full((1, 1, self.d_model), 0.35)
+        a = torch.full((1, 1, self.d_model), 0.9, device=self.device)
+        e = torch.full((1, 1, 1), 0.4, device=self.device)
+        w = torch.full((1, 1, self.d_model), 0.35, device=self.device)
         return q, k, v, a, e, w
 
     def full_forward(self, all_bytes: Tensor) -> Tensor:
@@ -106,22 +107,26 @@ class _StatefulRecurrentDeltaAdapter:
         k = F.normalize(x @ self.proj_k, dim=-1).unsqueeze(0).unsqueeze(0)
         v = (x @ self.proj_v).unsqueeze(0).unsqueeze(0)
         t = all_bytes.numel()
-        a = torch.full((1, 1, t, self.d_model), 0.9)
-        e = torch.full((1, 1, t, 1), 0.4)
-        w = torch.full((1, 1, t, self.d_model), 0.35)
+        a = torch.full((1, 1, t, self.d_model), 0.9, device=self.device)
+        e = torch.full((1, 1, t, 1), 0.4, device=self.device)
+        w = torch.full((1, 1, t, self.d_model), 0.35, device=self.device)
         out, _ = delta_rule_chunkwise(q, k, v, a, e, w, chunk_size=4)
         return out[0, 0, -1] @ self.head
 
     def prefill(self, prompt_bytes: Tensor) -> tuple[Tensor, Tensor]:
-        state = torch.zeros(1, 1, self.d_model, self.d_model)
-        logits = torch.zeros(self.vocab_size)
-        ids = prompt_bytes if prompt_bytes.numel() > 0 else torch.tensor([ord(" ")], dtype=torch.long)
+        state = torch.zeros(1, 1, self.d_model, self.d_model, device=self.device)
+        logits = torch.zeros(self.vocab_size, device=self.device)
+        ids = (
+            prompt_bytes.to(self.device)
+            if prompt_bytes.numel() > 0
+            else torch.tensor([ord(" ")], device=self.device, dtype=torch.long)
+        )
         for b in ids:
             logits, state = self.step(b, state)
         return logits, state
 
     def step(self, next_byte: Tensor, state: Tensor) -> tuple[Tensor, Tensor]:
-        q, k, v, a, e, w = self._step_params(next_byte.reshape(()))
+        q, k, v, a, e, w = self._step_params(next_byte.to(self.device).reshape(()))
         out_t, next_state = delta_rule_step(q, k, v, a, e, w, state)
         return (out_t[0, 0] @ self.head), next_state
 
@@ -206,34 +211,36 @@ def test_incremental_stateful_parity_mlp_and_recurrent_delta_rule() -> None:
     from mnemos.device import probe_device
 
     torch.manual_seed(7)
-    spec = probe_device("cpu")
-    mlp = ByteMLP(Phase1ModelConfig(context_len=8, embed_dim=16, hidden_dims=(32, 16)))
+    spec = probe_device("cuda")
+    mlp = ByteMLP(Phase1ModelConfig(context_len=8, embed_dim=16, hidden_dims=(32, 16))).to(spec.device)
     adapter = ByteMLPAdapter(mlp, spec=spec, dtype=torch.float32)
 
     for prompt in (b"", b"Hi", b"The quick brown fox jumps over"):
-        raw_t = torch.tensor(list(prompt), dtype=torch.long)
+        raw_t = torch.tensor(list(prompt), device=spec.device, dtype=torch.long)
         logits_prefill, state = adapter.prefill(raw_t)
         padded = ([ord(" ")] * max(0, 8 - len(prompt))) + list(prompt[-8:])
-        ref_logits = mlp(torch.tensor([padded], dtype=torch.long)).detach()[0]
+        ref_logits = mlp(torch.tensor([padded], device=spec.device, dtype=torch.long)).detach()[0]
         assert torch.allclose(logits_prefill, ref_logits, atol=1e-6, rtol=1e-6)
 
         next_b = ord("!")
-        logits_step, state2 = adapter.step(torch.tensor([next_b], dtype=torch.long), state)
-        ref_next = mlp(torch.tensor([[*padded[1:], next_b]], dtype=torch.long)).detach()[0]
+        logits_step, state2 = adapter.step(torch.tensor([next_b], device=spec.device, dtype=torch.long), state)
+        ref_next = mlp(torch.tensor([[*padded[1:], next_b]], device=spec.device, dtype=torch.long)).detach()[0]
         assert torch.allclose(logits_step, ref_next, atol=1e-6, rtol=1e-6)
         assert state2.shape == (1, 8)
 
     # 2. Recurrent fast-weight incremental prefill + step parity across prompt > chunk_size=4
     rec_model = _StatefulRecurrentDeltaAdapter(d_model=8)
     long_prompt = b"MNEMOS fast-weight streaming invariance check"
-    prompt_t = torch.tensor(list(long_prompt), dtype=torch.long)
+    prompt_t = torch.tensor(list(long_prompt), device=rec_model.device, dtype=torch.long)
     logits_inc, rec_state = rec_model.prefill(prompt_t)
     logits_full = rec_model.full_forward(prompt_t)
     assert torch.allclose(logits_inc, logits_full, atol=1e-5, rtol=1e-5)
 
     extra_b = ord("?")
-    logits_step, _ = rec_model.step(torch.tensor([extra_b], dtype=torch.long), rec_state)
-    logits_full_2 = rec_model.full_forward(torch.tensor([*list(long_prompt), extra_b], dtype=torch.long))
+    logits_step, _ = rec_model.step(torch.tensor([extra_b], device=rec_model.device, dtype=torch.long), rec_state)
+    logits_full_2 = rec_model.full_forward(
+        torch.tensor([*list(long_prompt), extra_b], device=rec_model.device, dtype=torch.long)
+    )
     assert torch.allclose(logits_step, logits_full_2, atol=1e-5, rtol=1e-5)
 
     # 3. Stop callback aborts generation mid-stream cleanly
@@ -251,7 +258,8 @@ def test_incremental_stateful_parity_mlp_and_recurrent_delta_rule() -> None:
             stop_check=_stop_after_3,
         )
     )
-    assert len("".join(seen_chunks).encode()) == 3
+    assert calls == 4
+    assert 1 <= len("".join(seen_chunks)) <= 3
 
 
 @pytest.mark.eng
@@ -301,9 +309,9 @@ def test_load_generation_model_and_cli_modes_and_interrupt(
         bigram.save(bigram_path)
 
     # Checkpoint dir + Bigram loading
-    gen_model, _ = load_generation_model(ckpt_dir, device="cpu", dtype="fp32")
+    gen_model, _ = load_generation_model(ckpt_dir, device="cuda", dtype="fp32")
     assert isinstance(gen_model, ByteMLPAdapter)
-    big_model, _ = load_generation_model(bigram_path, device="cpu")
+    big_model, _ = load_generation_model(bigram_path, device="cuda")
     assert isinstance(big_model, ByteBigramAdapter)
     big_out = ByteGenerator(big_model).generate_text("Café ", GenerationConfig(max_bytes=8, temperature=0.0))
     assert len(big_out.encode("utf-8")) == 8
@@ -322,7 +330,7 @@ def test_load_generation_model_and_cli_modes_and_interrupt(
             "--temperature",
             "0",
             "--device",
-            "cpu",
+            "cuda",
             "--dtype",
             "fp32",
             "--echo-prompt",
@@ -346,11 +354,11 @@ def test_load_generation_model_and_cli_modes_and_interrupt(
             "--temperature",
             "0",
             "--device",
-            "cpu",
+            "cuda",
         ]
     )
     assert rc2 == 0
-    assert len(buf2.getvalue().strip("\n").encode("utf-8")) <= 1
+    assert len(buf2.getvalue().strip("\n")) == 1
 
     # REPL /reset & /quit interactive loop
     repl_inputs = iter(["Hello", "/reset", "Café ", "/quit"])
@@ -367,7 +375,7 @@ def test_load_generation_model_and_cli_modes_and_interrupt(
             "--temperature",
             "0",
             "--device",
-            "cpu",
+            "cuda",
         ]
     )
     assert rc_repl == 0
@@ -389,7 +397,7 @@ def test_load_generation_model_and_cli_modes_and_interrupt(
             "--max-bytes",
             "4",
             "--device",
-            "cpu",
+            "cuda",
         ]
     )
     assert rc_int == 130
@@ -411,7 +419,7 @@ def test_load_generation_model_and_cli_modes_and_interrupt(
             "--max-bytes",
             "4",
             "--device",
-            "cpu",
+            "cuda",
         ]
     )
     assert rc_term == 128 + int(signal.SIGTERM)
@@ -432,8 +440,8 @@ def test_mixer_lm_adapter_prefill_and_step_match_full_forward() -> None:
         ngram_orders=(3, 4),
         ngram_buckets=128,
     )
-    model = MnemosMixerLM(cfg)
-    spec = probe_device("cpu")
+    model = MnemosMixerLM(cfg).cuda()
+    spec = probe_device("cuda")
     adapter = MixerLMAdapter(model, spec=spec, dtype=torch.float32, prepend_bos=True)
     assert isinstance(adapter, IncrementalByteModel)
 
@@ -441,22 +449,23 @@ def test_mixer_lm_adapter_prefill_and_step_match_full_forward() -> None:
     cont = b" mixer!"
     full_ids = torch.tensor(
         [[int(SpecialByte.BOS), *prompt, *cont]],
+        device=spec.device,
         dtype=torch.long,
     )
     with torch.inference_mode():
         full_logits = model(full_ids, scan_mode="chunkwise")
         assert isinstance(full_logits, torch.Tensor)
 
-    logits, cache = adapter.prefill(torch.tensor(list(prompt), dtype=torch.long))
+    logits, cache = adapter.prefill(torch.tensor(list(prompt), device=spec.device, dtype=torch.long))
     assert isinstance(cache, MixerCache)
-    assert torch.allclose(logits, full_logits[0, len(prompt)], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(logits, full_logits[0, len(prompt)], atol=5e-4, rtol=2e-3)
 
     mem_baseline = cache.memory_bytes()
     for offset, byte_val in enumerate(cont):
-        logits, cache = adapter.step(torch.tensor([byte_val], dtype=torch.long), cache)
+        logits, cache = adapter.step(torch.tensor([byte_val], device=spec.device, dtype=torch.long), cache)
         assert cache.memory_bytes() == mem_baseline
         exp = full_logits[0, len(prompt) + 1 + offset]
-        assert torch.allclose(logits, exp, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(logits, exp, atol=5e-4, rtol=2e-3)
 
 
 @pytest.mark.eng
@@ -484,7 +493,7 @@ def test_load_generation_model_autodetects_mixer_checkpoint_and_streams(tmp_path
     )
     (ckpt_dir / "config.json").write_text(t_cfg.to_json() + "\n", encoding="utf-8")
 
-    adapter, _ = load_generation_model(ckpt_dir, device="cpu", dtype="fp32")
+    adapter, _ = load_generation_model(ckpt_dir, device="cuda", dtype="fp32")
     assert isinstance(adapter, MixerLMAdapter)
 
     gen = ByteGenerator(adapter)

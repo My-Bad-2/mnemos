@@ -9,9 +9,10 @@ import torch.nn.functional as F
 from mnemos.config import DataBucket, LicenseClass, Phase1ModelConfig
 from mnemos.data.loader import ByteWindowLoader, ShardCorpus
 from mnemos.data.sharding import ByteShardBuilder, RawDocument
-from mnemos.models.ngram import LN2, ByteBigram, ByteMLP
+from mnemos.models.bigram import LN2, ByteBigram
+from mnemos.models.mlp import ByteMLP
 from mnemos.train.eval import evaluate_mlp_bpb, evaluate_phase1_gate
-from mnemos.train.logger import JsonlMetricTailer, MetricsLogger
+from mnemos.viz.logger import JsonlMetricTailer, MetricsLogger
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -104,11 +105,11 @@ def test_evaluate_mlp_bpb_exact_weighted_average_and_restores_train_mode(tmp_pat
     _, val_corpus = _build_eval_shards(tmp_path)
     torch.manual_seed(7)
     cfg = Phase1ModelConfig(vocab_size=256, context_len=8, embed_dim=16, hidden_dims=(32, 16))
-    model = ByteMLP(cfg)
+    model = ByteMLP(cfg).cuda()
     model.train(True)
 
     # Deliberately pick batch_size=73 so the final batch is partial
-    res = evaluate_mlp_bpb(model, val_corpus, batch_size=73)
+    res = evaluate_mlp_bpb(model, val_corpus, batch_size=73, device="cuda")
     assert model.training is True
     assert res.num_bytes == val_corpus.total_bytes - cfg.context_len
 
@@ -119,6 +120,7 @@ def test_evaluate_mlp_bpb_exact_weighted_average_and_restores_train_mode(tmp_pat
         context_len=cfg.context_len,
         shuffle=False,
         loop=False,
+        device="cuda",
     )
     only_batch = full_loader.next_batch()
     assert only_batch is not None
@@ -129,7 +131,7 @@ def test_evaluate_mlp_bpb_exact_weighted_average_and_restores_train_mode(tmp_pat
     assert res.bpb == pytest.approx(expected_nats / LN2, rel=1e-6, abs=1e-6)
 
     # Verify max_bytes cap works deterministically
-    capped = evaluate_mlp_bpb(model, val_corpus, batch_size=64, max_bytes=150)
+    capped = evaluate_mlp_bpb(model, val_corpus, batch_size=64, max_bytes=150, device="cuda")
     assert capped.num_bytes == 150
 
 
@@ -140,8 +142,8 @@ def test_evaluate_phase1_gate_report_passes_on_trained_mlp(tmp_path: Path) -> No
 
     torch.manual_seed(1337)
     cfg = Phase1ModelConfig(vocab_size=256, context_len=8, embed_dim=32, hidden_dims=(128, 64))
-    mlp = ByteMLP(cfg)
-    loader = ByteWindowLoader(train_corpus, batch_size=128, context_len=8, shuffle=True, seed=1337)
+    mlp = ByteMLP(cfg).cuda()
+    loader = ByteWindowLoader(train_corpus, batch_size=128, context_len=8, shuffle=True, seed=1337, device="cuda")
     opt = torch.optim.AdamW(mlp.parameters(), lr=5e-3, betas=(0.9, 0.95), weight_decay=0.01)
 
     for _ in range(120):
@@ -152,7 +154,7 @@ def test_evaluate_phase1_gate_report_passes_on_trained_mlp(tmp_path: Path) -> No
         loss.total_loss.backward()
         opt.step()
 
-    report = evaluate_phase1_gate(bigram, mlp, val_corpus, batch_size=256)
+    report = evaluate_phase1_gate(bigram, mlp, val_corpus, batch_size=256, device="cuda")
     assert report.bigram_gate_passed is True
     assert report.mlp_gate_passed is True
     assert report.passed is True

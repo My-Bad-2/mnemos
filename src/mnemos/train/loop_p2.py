@@ -21,10 +21,10 @@ import os
 import shutil
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from safetensors.torch import save_file as save_safetensors_torch
@@ -54,14 +54,41 @@ from mnemos.io.checkpoint import (
 )
 from mnemos.models.mixer_lm import MnemosMixerLM
 from mnemos.optim.muon import MnemosOptim
-from mnemos.runtime import ResourceScope
-from mnemos.train.loop import cosine_warmup_lr
+from mnemos.runtime import ResourceScope, init_distributed
+from mnemos.train.amp import AmpGradScaler
+from mnemos.train.loop import _step_dir_sort_key, cosine_warmup_lr
 from mnemos.train.probes import Phase2GateReport, evaluate_mixer_bpb, evaluate_phase2_gate
 from mnemos.viz.dashboard import DetachedMonitorProcess, LiveTrainingMonitor, has_gui_display
 from mnemos.viz.logger import MetricRecord, MetricsLogger
 
 if TYPE_CHECKING:
+    from typing import Any
+
     from mnemos.data.sharding import SplitName
+
+
+class _Phase2LossWrapper(torch.nn.Module):
+    """Forwards through DDP so gradient hooks execute on `compute_loss`."""
+
+    def __init__(self, inner: MnemosMixerLM, z_loss_weight: float) -> None:
+        super().__init__()
+        self.inner = inner
+        self.z_loss_weight = z_loss_weight
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        targets: torch.Tensor,
+        reset_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        out = self.inner.compute_loss(
+            input_ids,
+            targets,
+            reset_mask=reset_mask,
+            z_loss_weight=self.z_loss_weight,
+            scan_mode="chunkwise",
+        )
+        return out.total_loss, out.ce_loss, out.z_loss, out.bpb
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +187,7 @@ def save_phase2_checkpoint(
     bytes_seen: int,
     tokens_seen: int,
     wall_time_s: float,
+    scaler: AmpGradScaler | None = None,
 ) -> Path:
     """Atomically persist Phase 2 weights (`safetensors`), Muon/AdamW/loader/RNG state, and config."""
     out_dir = Path(ckpt_dir)
@@ -180,7 +208,7 @@ def save_phase2_checkpoint(
             tmp_dir / "optim.pt",
         )
 
-        state_payload = {
+        state_payload: dict[str, Any] = {
             "schema_version": 1,
             "step": step,
             "bytes_seen": bytes_seen,
@@ -190,6 +218,8 @@ def save_phase2_checkpoint(
             "loader": _encode_json_value(loader.state_dict()),
             "rng": serialize_rng_state(capture_rng_state()),
         }
+        if scaler is not None and scaler.enabled:
+            state_payload["grad_scaler"] = scaler.state_dict()
         (tmp_dir / "state.json").write_text(
             json.dumps(state_payload, indent=2) + "\n",
             encoding="utf-8",
@@ -209,6 +239,7 @@ def load_phase2_checkpoint(
     loader: PackedSequenceLoader,
     config: Phase2TrainConfig,
     device: torch.device,
+    scaler: AmpGradScaler | None = None,
 ) -> tuple[int, int, int, float]:
     """Restore exact Phase 2 state. Returns `(step, bytes_seen, tokens_seen, wall_time_s)`."""
     in_dir = Path(ckpt_dir)
@@ -226,6 +257,8 @@ def load_phase2_checkpoint(
 
         optim_state = torch.load(in_dir / "optim.pt", map_location="cpu", weights_only=True)
         optimizer.load_state_dict(_move_state_tensors(optim_state, device))
+        if scaler is not None:
+            scaler.load_state_dict(meta.get("grad_scaler"))
         loader.load_state_dict(_decode_json_value(meta["loader"]))
         restore_rng_state(deserialize_rng_state(meta["rng"]))
 
@@ -261,9 +294,12 @@ def load_phase2_checkpoint(
 
 
 def _prune_step_checkpoints(ckpt_root: Path, keep_last: int | None) -> None:
-    if keep_last is None:
+    if keep_last is None or keep_last < 0:
         return
-    step_dirs = sorted(p for p in ckpt_root.glob("step_*") if p.is_dir())
+    step_dirs = sorted(
+        (p for p in ckpt_root.glob("step_*") if p.is_dir()),
+        key=_step_dir_sort_key,
+    )
     if keep_last == 0:
         for old_dir in step_dirs:
             shutil.rmtree(old_dir, ignore_errors=True)
@@ -287,7 +323,7 @@ def train_phase2(
     run_parity_probe: bool = False,
     run_sample_probe: bool = False,
 ) -> Phase2TrainResult:
-    """Train `MnemosMixerLM` (Phase 2) with Muon + AdamW, `bf16` autocast, and live telemetry."""
+    """Train `MnemosMixerLM` (Phase 2) with Muon + AdamW, portable AMP (`bf16`/`fp16+GradScaler`), DDP, and live telemetry."""
     cfg = config or Phase2TrainConfig()
     out_dir = Path(output_dir)
     ckpt_root = out_dir / "checkpoints"
@@ -297,10 +333,14 @@ def train_phase2(
     dev = get_device(device)
     spec = probe_device(dev)
     configure_backend(spec)
-    seed_everything(cfg.seed, deterministic=cfg.deterministic)
-    use_amp = dev.type in {"cuda", "tpu"}
+    use_amp = spec.amp_dtype != torch.float32
+    scaler = AmpGradScaler(enabled=spec.needs_grad_scaler)
 
-    with ResourceScope(device=dev) as scope:
+    with ResourceScope(device=dev, install_signals=True, destroy_dist_on_exit=True) as scope:
+        dist_ctx = init_distributed(dev)
+        scope.register(dist_ctx.close)
+        seed_everything(cfg.seed + dist_ctx.rank, deterministic=cfg.deterministic)
+
         train_corpus = ShardCorpus(shard_dir, split="train")
         scope.register(train_corpus.close)
         val_corpus = ShardCorpus(shard_dir, split=val_split)
@@ -311,7 +351,13 @@ def train_phase2(
             scope.register(code_corpus.close)
 
         raw_model = MnemosMixerLM(cfg.model).to(dev)
+        use_compile = bool(cfg.compile_model)
         optimizer = build_phase2_optimizer(raw_model, cfg)
+        train_module: torch.nn.Module | None = (
+            dist_ctx.wrap_ddp(_Phase2LossWrapper(raw_model, cfg.z_loss_weight))
+            if dist_ctx.enabled
+            else None
+        )
         loader = PackedSequenceLoader(
             train_corpus,
             batch_size=cfg.batch_size,
@@ -320,6 +366,8 @@ def train_phase2(
             seed=cfg.seed,
             prefetch_batches=cfg.prefetch_batches,
             device=dev,
+            rank=dist_ctx.rank,
+            world_size=dist_ctx.world_size,
         )
         scope.register(loader.close)
 
@@ -336,6 +384,7 @@ def train_phase2(
                     loader=loader,
                     config=cfg,
                     device=dev,
+                    scaler=scaler,
                 )
 
             def _forward_and_loss(
@@ -343,6 +392,8 @@ def train_phase2(
                 targets: torch.Tensor,
                 reset_mask: torch.Tensor,
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                if train_module is not None:
+                    return train_module(input_ids, targets, reset_mask)
                 out = raw_model.compute_loss(
                     input_ids,
                     targets,
@@ -352,24 +403,15 @@ def train_phase2(
                 )
                 return out.total_loss, out.ce_loss, out.z_loss, out.bpb
 
-            if cfg.compile_model and spec.backend == "tpu":
-                loss_step_fn = compile_step(
-                    _forward_and_loss,
+            if use_compile:
+                raw_model.embed.forward = compile_step(
+                    raw_model.embed.forward,
                     spec,
                     enable=True,
                     fullgraph=True,
                     dynamic=False,
                 )
-            else:
-                if cfg.compile_model and spec.backend == "cuda":
-                    raw_model.embed.forward = compile_step(
-                        raw_model.embed.forward,
-                        spec,
-                        enable=True,
-                        fullgraph=True,
-                        dynamic=False,
-                    )
-                loss_step_fn = _forward_and_loss
+            loss_step_fn = _forward_and_loss
 
             eff_total_bytes: int | None = cfg.total_bytes
             if cfg.epochs is not None:
@@ -382,7 +424,7 @@ def train_phase2(
 
             step_caps: list[int] = []
             if eff_total_bytes is not None:
-                step_caps.append(math.ceil(eff_total_bytes / cfg.bytes_per_step))
+                step_caps.append(math.ceil(eff_total_bytes / (cfg.bytes_per_step * dist_ctx.world_size)))
             if cfg.max_steps is not None:
                 step_caps.append(cfg.max_steps)
             if max_steps is not None:
@@ -393,23 +435,29 @@ def train_phase2(
 
             metrics_path = out_dir / "metrics.jsonl"
             curve_png = out_dir / "training_curve.png" if cfg.monitor.save_png else None
-            interactive_gui = bool(cfg.monitor.enabled and has_gui_display())
+            interactive_gui = bool(dist_ctx.is_main and cfg.monitor.enabled and has_gui_display())
             local_monitor_cfg = (
                 cfg.monitor.model_copy(update={"enabled": False})
                 if interactive_gui
-                else cfg.monitor
+                else (cfg.monitor if dist_ctx.is_main else cfg.monitor.model_copy(update={"enabled": False, "save_png": False}))
             )
 
-            logger = MetricsLogger(metrics_path, wall_time_offset_s=wall_offset_s)
-            scope.register(logger.close)
-            monitor = LiveTrainingMonitor(
-                local_monitor_cfg,
-                run_name=cfg.run_name,
-                total_bytes=eff_total_bytes,
-                total_steps=end_step,
-                output_png=curve_png,
+            logger = MetricsLogger(metrics_path, wall_time_offset_s=wall_offset_s) if dist_ctx.is_main else None
+            if logger is not None:
+                scope.register(logger.close)
+            monitor = (
+                LiveTrainingMonitor(
+                    local_monitor_cfg,
+                    run_name=cfg.run_name,
+                    total_bytes=eff_total_bytes,
+                    total_steps=end_step,
+                    output_png=curve_png,
+                )
+                if dist_ctx.is_main
+                else None
             )
-            scope.register(monitor.close)
+            if monitor is not None:
+                scope.register(monitor.close)
 
             if interactive_gui:
                 detached_gui = DetachedMonitorProcess(
@@ -422,7 +470,7 @@ def train_phase2(
                 )
                 scope.register(detached_gui.close)
 
-            if phase1_english_bpb is not None:
+            if phase1_english_bpb is not None and logger is not None and monitor is not None:
                 baseline_rec = logger.log_baselines(
                     unigram_bpb=phase1_english_bpb,
                     bigram_bpb=phase1_english_bpb * 0.75,
@@ -475,22 +523,30 @@ def train_phase2(
                 micro_count = 0
                 exhausted = False
 
-                for _ in range(cfg.grad_accum_steps):
+                no_sync_fn = getattr(train_module, "no_sync", None) if train_module is not None else None
+                for micro_idx in range(cfg.grad_accum_steps):
                     batch = loader.next_batch()
                     if batch is None:
                         exhausted = True
                         break
-                    amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
-                    with amp_ctx:
-                        tot, ce_t, z_t, bpb_t = loss_step_fn(
-                            batch.input_ids,
-                            batch.targets,
-                            batch.reset_mask,
-                        )
-                    (tot * inv_accum).backward()
+                    is_final_micro = micro_idx == (cfg.grad_accum_steps - 1)
+                    sync_ctx: AbstractContextManager[Any] = (
+                        cast("AbstractContextManager[Any]", no_sync_fn())
+                        if (callable(no_sync_fn) and not is_final_micro)
+                        else nullcontext()
+                    )
+                    with sync_ctx:
+                        amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
+                        with amp_ctx:
+                            tot, ce_t, z_t, bpb_t = loss_step_fn(
+                                batch.input_ids,
+                                batch.targets,
+                                batch.reset_mask,
+                            )
+                        scaler.scale_loss(tot * inv_accum).backward()
                     micro_count += 1
-                    step_bytes += batch.num_bytes
-                    step_tokens += batch.num_tokens
+                    step_bytes += batch.num_bytes * dist_ctx.world_size
+                    step_tokens += batch.num_tokens * dist_ctx.world_size
                     ce_sum_t = ce_sum_t + ce_t.detach().float()
                     z_sum_t = z_sum_t + z_t.detach().float()
                     bpb_sum_t = bpb_sum_t + bpb_t.detach().float()
@@ -501,12 +557,12 @@ def train_phase2(
                     break
 
                 inv_done = 1.0 / micro_count
-                ce_acc_t = ce_sum_t * inv_done
-                z_acc_t = z_sum_t * inv_done
-                bpb_acc_t = bpb_sum_t * inv_done
+                ce_acc_t = dist_ctx.all_reduce_mean(ce_sum_t * inv_done)
+                z_acc_t = dist_ctx.all_reduce_mean(z_sum_t * inv_done)
+                bpb_acc_t = dist_ctx.all_reduce_mean(bpb_sum_t * inv_done)
 
-                grad_norm_t = optimizer.clip_gradients(cfg.grad_clip)
-                optimizer.step()
+                grad_norm_t = scaler.unscale_and_clip_phase2(optimizer, cfg.grad_clip)
+                scaler.step_phase2(optimizer)
 
                 bytes_seen += step_bytes
                 tokens_seen += step_tokens
@@ -525,18 +581,19 @@ def train_phase2(
                     gnorm_val = float(grad_norm_t.item())
                     synced_last_bpb = True
                     watchdog.update(step, last_train_bpb)
-                    rec = logger.log_train(
-                        step=step,
-                        bytes_seen=bytes_seen,
-                        train_bpb=last_train_bpb,
-                        ce_loss=ce_val,
-                        z_loss=z_val,
-                        lr=lr_adam,
-                        grad_norm=gnorm_val,
-                        bytes_per_sec=interval_bytes / elapsed,
-                        step_ms=(elapsed / max(1, interval_steps)) * 1e3,
-                    )
-                    monitor.record(rec)
+                    if logger is not None and monitor is not None:
+                        rec = logger.log_train(
+                            step=step,
+                            bytes_seen=bytes_seen,
+                            train_bpb=last_train_bpb,
+                            ce_loss=ce_val,
+                            z_loss=z_val,
+                            lr=lr_adam,
+                            grad_norm=gnorm_val,
+                            bytes_per_sec=interval_bytes / elapsed,
+                            step_ms=(elapsed / max(1, interval_steps)) * 1e3,
+                        )
+                        monitor.record(rec)
                     interval_t0 = now
                     interval_bytes = 0
                     interval_steps = 0
@@ -550,29 +607,48 @@ def train_phase2(
 
                 if step % cfg.eval_every_steps == 0 and (end_step is None or step < end_step):
                     ran_maintenance = True
-                    val_res = evaluate_mixer_bpb(
-                        raw_model,
-                        val_corpus,
-                        seq_len=cfg.seq_len,
-                        batch_size=max(1, cfg.batch_size // 2),
-                        device=dev,
-                        max_bytes=val_max_bytes,
-                        use_autocast=use_amp,
-                    )
-                    raw_model.train()
-                    eval_rec = logger.log_eval(
-                        step=step,
-                        bytes_seen=bytes_seen,
-                        val_bpb=val_res.bpb,
-                        ce_loss=val_res.ce_nats,
-                        split=val_split,
-                        bytes_per_sec=val_res.bytes_per_sec,
-                    )
-                    monitor.record(eval_rec)
-                    if val_res.bpb < best_val_bpb:
-                        best_val_bpb = val_res.bpb
+                    if dist_ctx.is_main:
+                        val_res = evaluate_mixer_bpb(
+                            raw_model,
+                            val_corpus,
+                            seq_len=cfg.seq_len,
+                            batch_size=max(1, cfg.batch_size // 2),
+                            device=dev,
+                            max_bytes=val_max_bytes,
+                            use_autocast=use_amp,
+                        )
+                        raw_model.train()
+                        if logger is not None and monitor is not None:
+                            eval_rec = logger.log_eval(
+                                step=step,
+                                bytes_seen=bytes_seen,
+                                val_bpb=val_res.bpb,
+                                ce_loss=val_res.ce_nats,
+                                split=val_split,
+                                bytes_per_sec=val_res.bytes_per_sec,
+                            )
+                            monitor.record(eval_rec)
+                        if val_res.bpb < best_val_bpb and logger is not None:
+                            best_val_bpb = val_res.bpb
+                            save_phase2_checkpoint(
+                                ckpt_root / "best",
+                                model=raw_model,
+                                optimizer=optimizer,
+                                loader=loader,
+                                config=cfg,
+                                step=step,
+                                bytes_seen=bytes_seen,
+                                tokens_seen=tokens_seen,
+                                wall_time_s=logger.elapsed_s,
+                                scaler=scaler,
+                            )
+                    dist_ctx.barrier()
+
+                if step % cfg.checkpoint_every_steps == 0 and (end_step is None or step < end_step):
+                    ran_maintenance = True
+                    if dist_ctx.is_main and logger is not None:
                         save_phase2_checkpoint(
-                            ckpt_root / "best",
+                            ckpt_root / f"step_{step:07d}",
                             model=raw_model,
                             optimizer=optimizer,
                             loader=loader,
@@ -581,22 +657,10 @@ def train_phase2(
                             bytes_seen=bytes_seen,
                             tokens_seen=tokens_seen,
                             wall_time_s=logger.elapsed_s,
+                            scaler=scaler,
                         )
-
-                if step % cfg.checkpoint_every_steps == 0 and (end_step is None or step < end_step):
-                    ran_maintenance = True
-                    save_phase2_checkpoint(
-                        ckpt_root / f"step_{step:07d}",
-                        model=raw_model,
-                        optimizer=optimizer,
-                        loader=loader,
-                        config=cfg,
-                        step=step,
-                        bytes_seen=bytes_seen,
-                        tokens_seen=tokens_seen,
-                        wall_time_s=logger.elapsed_s,
-                    )
-                    _prune_step_checkpoints(ckpt_root, cfg.keep_last_checkpoints)
+                        _prune_step_checkpoints(ckpt_root, cfg.keep_last_checkpoints)
+                    dist_ctx.barrier()
 
                 if ran_maintenance:
                     interval_t0 += time.perf_counter() - pause_t0
@@ -606,17 +670,20 @@ def train_phase2(
                 watchdog.update(step, last_train_bpb)
 
             scope.raise_if_stopped()
-            final_ckpt = save_phase2_checkpoint(
-                ckpt_root / "final",
-                model=raw_model,
-                optimizer=optimizer,
-                loader=loader,
-                config=cfg,
-                step=step,
-                bytes_seen=bytes_seen,
-                tokens_seen=tokens_seen,
-                wall_time_s=logger.elapsed_s,
-            )
+            final_ckpt = ckpt_root / "final"
+            if dist_ctx.is_main and logger is not None:
+                final_ckpt = save_phase2_checkpoint(
+                    ckpt_root / "final",
+                    model=raw_model,
+                    optimizer=optimizer,
+                    loader=loader,
+                    config=cfg,
+                    step=step,
+                    bytes_seen=bytes_seen,
+                    tokens_seen=tokens_seen,
+                    wall_time_s=logger.elapsed_s,
+                    scaler=scaler,
+                )
             gate_report = evaluate_phase2_gate(
                 raw_model,
                 val_corpus,
@@ -629,35 +696,38 @@ def train_phase2(
                 run_parity_probe=run_parity_probe,
                 run_sample_probe=run_sample_probe,
             )
-            final_eval_rec = logger.log_eval(
-                step=step,
-                bytes_seen=bytes_seen,
-                val_bpb=gate_report.english_bpb,
-                ce_loss=gate_report.english_bpb * math.log(2.0),
-                split=val_split,
-            )
-            monitor.record(final_eval_rec)
-            logger.log_record(
-                MetricRecord(
-                    event="gate",
+            if dist_ctx.is_main and logger is not None and monitor is not None:
+                final_eval_rec = logger.log_eval(
                     step=step,
                     bytes_seen=bytes_seen,
-                    wall_time_s=logger.elapsed_s,
                     val_bpb=gate_report.english_bpb,
+                    ce_loss=gate_report.english_bpb * math.log(2.0),
                     split=val_split,
-                    extra={
-                        "passed": gate_report.passed,
-                        "spike_count": watchdog.spike_count,
-                        "unrecovered_spikes": watchdog.unrecovered_spikes,
-                    },
                 )
-            )
+                monitor.record(final_eval_rec)
+                logger.log_record(
+                    MetricRecord(
+                        event="gate",
+                        step=step,
+                        bytes_seen=bytes_seen,
+                        wall_time_s=logger.elapsed_s,
+                        val_bpb=gate_report.english_bpb,
+                        split=val_split,
+                        extra={
+                            "passed": gate_report.passed,
+                            "spike_count": watchdog.spike_count,
+                            "unrecovered_spikes": watchdog.unrecovered_spikes,
+                        },
+                    )
+                )
+            dist_ctx.barrier()
         finally:
-            del loader, optimizer, raw_model
+            del loader, optimizer, train_module, raw_model
 
-    report_tmp = out_dir / "gate_report.json.tmp"
-    report_tmp.write_text(json.dumps(gate_report.to_dict(), indent=2) + "\n", encoding="utf-8")
-    os.replace(report_tmp, out_dir / "gate_report.json")
+    if dist_ctx.is_main:
+        report_tmp = out_dir / "gate_report.json.tmp"
+        report_tmp.write_text(json.dumps(gate_report.to_dict(), indent=2) + "\n", encoding="utf-8")
+        os.replace(report_tmp, out_dir / "gate_report.json")
 
     return Phase2TrainResult(
         gate_report=gate_report,

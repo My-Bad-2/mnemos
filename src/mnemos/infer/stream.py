@@ -68,8 +68,7 @@ class ByteGenerator:
     def _make_torch_generator(self, seed: int | None) -> torch.Generator | None:
         if seed is None:
             return None
-        gen_dev = "cpu" if self.model.device.type == "tpu" else str(self.model.device)
-        gen = torch.Generator(device=gen_dev)
+        gen = torch.Generator(device=self.model.device)
         gen.manual_seed(seed)
         return gen
 

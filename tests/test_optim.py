@@ -25,7 +25,7 @@ def test_split_parameters_routes_muon_vs_adamw_cleanly() -> None:
             self.norm = RMSNorm(64)
             self.head = Linear(64, 260, bias=False, use_muon=False)
 
-    model = ToyModel()
+    model = ToyModel().cuda()
     split = split_parameters(model)
 
     assert len(split.muon_params) == 1
@@ -39,7 +39,7 @@ def test_split_parameters_routes_muon_vs_adamw_cleanly() -> None:
 
 @pytest.mark.eng
 def test_native_muon_uses_match_rms_adamw_scaling() -> None:
-    model = Linear(16, 24, bias=False, use_muon=True)
+    model = Linear(16, 24, bias=False, use_muon=True).cuda()
     opt = build_optimizer(model, OptimConfig(lr=1e-3))
     assert opt.muon is not None
     assert opt.muon.param_groups[0]["adjust_lr_fn"] == "match_rms_adamw"
@@ -49,11 +49,12 @@ def test_native_muon_uses_match_rms_adamw_scaling() -> None:
 def test_smoke_training_loop_16x16_and_exact_resume() -> None:
     """verification loop: 16 -> 16 Linear trains stably & resumes exactly."""
     seed_everything(7, deterministic=True)
-    x = torch.randn(32, 16)
-    target_w = torch.randn(16, 16) * 0.5
+    dev = torch.device("cuda")
+    x = torch.randn(32, 16, device=dev)
+    target_w = torch.randn(16, 16, device=dev) * 0.5
     y = x @ target_w.T
 
-    model = Linear(16, 16, bias=True, use_muon=True)
+    model = Linear(16, 16, bias=True, use_muon=True).to(dev)
     cfg = OptimConfig(lr=5e-2, weight_decay=0.0, grad_clip_norm=1.0)
     opt = build_optimizer(model, cfg)
 
@@ -77,7 +78,7 @@ def test_smoke_training_loop_16x16_and_exact_resume() -> None:
 
     assert ckpt_model is not None
     assert ckpt_opt is not None
-    resumed_model = Linear(16, 16, bias=True, use_muon=True)
+    resumed_model = Linear(16, 16, bias=True, use_muon=True).to(dev)
     resumed_model.load_state_dict(ckpt_model)
     resumed_opt = build_optimizer(resumed_model, cfg)
     resumed_opt.load_state_dict(ckpt_opt)

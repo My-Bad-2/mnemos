@@ -41,22 +41,12 @@ class SignalInterrupt(KeyboardInterrupt):
         super().__init__(f"Interrupted by {name}")
 
 
-def _tpu_module(torch_mod: Any) -> Any | None:
-    tpu_mod = getattr(torch_mod, "tpu", None)
-    if tpu_mod is None:
-        return None
-    is_avail = getattr(tpu_mod, "is_available", None)
-    if callable(is_avail) and is_avail():
-        return tpu_mod
-    return None
-
-
 def release_device_memory(
     device: torch.device | str | None = None,
     *,
     destroy_dist: bool = False,
 ) -> None:
-    """Immediately collect Python cycles and release CUDA / TorchTPU / distributed allocations."""
+    """Immediately collect Python cycles and release CUDA / distributed allocations."""
     gc.collect()
 
     if "torch" not in sys.modules:
@@ -64,11 +54,9 @@ def release_device_memory(
 
     import torch
 
-    target_type = torch.device(device).type if device is not None else None
-
-    if (target_type in (None, "cuda")) and torch.cuda.is_available() and torch.cuda.is_initialized():
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
         with contextlib.suppress(Exception):
-            if target_type == "cuda" and device is not None:
+            if device is not None and torch.device(device).type == "cuda":
                 torch.cuda.synchronize(device)
             else:
                 torch.cuda.synchronize()
@@ -76,15 +64,6 @@ def release_device_memory(
             torch.cuda.empty_cache()
         with contextlib.suppress(Exception):
             torch.cuda.ipc_collect()
-
-    if target_type in (None, "tpu"):
-        tpu_mod = _tpu_module(torch)
-        if tpu_mod is not None:
-            for attr in ("synchronize", "empty_cache"):
-                fn = getattr(tpu_mod, attr, None)
-                if callable(fn):
-                    with contextlib.suppress(Exception):
-                        fn()
 
     if destroy_dist:
         dist = getattr(torch, "distributed", None)
@@ -223,7 +202,11 @@ class ResourceScope:
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
                     signal.signal(sig, prev)
             self._prev_handlers.clear()
-            release_device_memory(self.device, destroy_dist=self.destroy_dist_on_exit)
+            pkg_mod = sys.modules.get("mnemos.runtime")
+            local_fn = release_device_memory
+            pkg_fn = getattr(pkg_mod, "release_device_memory", local_fn) if pkg_mod is not None else local_fn
+            rel_fn = pkg_fn if local_fn is _ORIG_RELEASE_DEVICE_MEMORY else local_fn
+            rel_fn(self.device, destroy_dist=self.destroy_dist_on_exit)
 
     def __exit__(
         self,
@@ -232,3 +215,6 @@ class ResourceScope:
         tb: TracebackType | None,
     ) -> None:
         self.close()
+
+
+_ORIG_RELEASE_DEVICE_MEMORY = release_device_memory

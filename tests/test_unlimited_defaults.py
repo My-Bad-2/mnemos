@@ -28,11 +28,11 @@ from mnemos.data.parquet import ParquetByteIterableDataset, iter_parquet_rows
 from mnemos.data.sharding import ByteShardBuilder, RawDocument
 from mnemos.infer import ByteGenerator, GenerationConfig, GenerationSession
 from mnemos.io.checkpoint import prune_checkpoints
-from mnemos.models.ngram import ByteMLP
+from mnemos.models.mlp import ByteMLP
 from mnemos.runtime import ResourceScope
-from mnemos.train.logger import JsonlMetricTailer, MetricRecord
 from mnemos.train.loop import train_phase1
-from mnemos.train.monitor import LiveTrainingMonitor
+from mnemos.viz.dashboard import LiveTrainingMonitor
+from mnemos.viz.logger import JsonlMetricTailer, MetricRecord
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -72,8 +72,8 @@ def _write_sample_parquet(path: Path, rows: list[str]) -> Path:
 @pytest.mark.eng
 def test_unlimited_config_defaults_and_large_bounds() -> None:
     mcfg = Phase1ModelConfig(context_len=128, embed_dim=8, hidden_dims=(16,))
-    mlp = ByteMLP(mcfg)
-    logits = mlp(torch.randint(0, 256, (2, 128), dtype=torch.long))
+    mlp = ByteMLP(mcfg).cuda()
+    logits = mlp(torch.randint(0, 256, (2, 128), device="cuda", dtype=torch.long))
     assert logits.shape == (2, 256)
 
     ocfg = OptimConfig(muon_ns_steps=25)
@@ -324,7 +324,7 @@ def test_training_unbounded_default_epochs_zero_steps_and_no_prune(tmp_path: Pat
         model=Phase1ModelConfig(embed_dim=8, hidden_dims=(16,)),
         monitor=MonitorConfig(enabled=False, save_png=False),
     )
-    res_zero = train_phase1(shard_dir, out_zero, config=cfg_zero, device="cpu", max_steps=0)
+    res_zero = train_phase1(shard_dir, out_zero, config=cfg_zero, device="cuda", max_steps=0)
     assert res_zero.steps_completed == 0
     assert res_zero.bytes_seen == 0
 
@@ -341,7 +341,7 @@ def test_training_unbounded_default_epochs_zero_steps_and_no_prune(tmp_path: Pat
         model=Phase1ModelConfig(embed_dim=8, hidden_dims=(16,)),
         monitor=MonitorConfig(enabled=False, save_png=False),
     )
-    res_ep = train_phase1(shard_dir, out_epochs, config=cfg_epochs, device="cpu")
+    res_ep = train_phase1(shard_dir, out_epochs, config=cfg_epochs, device="cuda")
     expected_steps = max(1, round(train_total_bytes * 0.25) // 32)
     assert res_ep.steps_completed >= 1
     assert res_ep.steps_completed <= expected_steps + 1
@@ -436,13 +436,13 @@ def test_invalid_limit_flags_fail_fast(tmp_path: Path) -> None:
                 "--max-steps",
                 "-1",
                 "--device",
-                "cpu",
+                "cuda",
             ]
         )
     with pytest.raises(ValidationError):
         monitor_cli_main(["--log", str(tmp_path / "m.jsonl"), "--once", "--no-gui", "--max-points", "0"])
     with pytest.raises(ValueError, match="max_bytes"):
-        generate_cli_main(["--checkpoint", str(tmp_path), "--max-bytes", "-1", "--device", "cpu"])
+        generate_cli_main(["--checkpoint", str(tmp_path), "--max-bytes", "-1", "--device", "cuda"])
 
 
 @pytest.mark.bpb

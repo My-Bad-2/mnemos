@@ -16,11 +16,13 @@ Copyright [2026] [Yash Verma]
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mnemos.config import MonitorConfig, Phase2TrainConfig
+from mnemos.device import get_device, probe_device
 from mnemos.runtime import SignalInterrupt
 from mnemos.train.loop_p2 import train_phase2
 
@@ -31,7 +33,7 @@ if TYPE_CHECKING:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mnemos-train-p2",
-        description="Train Phase 2 MnemosMixerLM (25.4M fast-weight stack) with Muon + AdamW.",
+        description="Train Phase 2 MnemosMixerLM (23.1M fast-weight stack) with Muon + AdamW.",
     )
     parser.add_argument("--shard-dir", type=Path, required=True, help="Directory with .bin/.idx shards.")
     parser.add_argument("--output-dir", type=Path, required=True, help="Run output directory.")
@@ -82,12 +84,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--code-shard-dir", type=Path, default=None)
     parser.add_argument("--phase1-bpb", type=float, default=None)
     parser.add_argument("--resume", type=Path, default=None)
-    parser.add_argument("--device", default="auto")
+    parser.add_argument("--device", default="auto", help="CUDA device: auto, cuda, cuda:N.")
     parser.add_argument(
         "--compile",
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable/disable torch.compile (default: enabled).",
+    )
+    parser.add_argument(
+        "--grad-checkpoint",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable block activation checkpointing to reduce peak VRAM (default: disabled).",
     )
     parser.add_argument("--live-plot", action="store_true", help="Open detached live Matplotlib GUI.")
     parser.add_argument(
@@ -131,6 +139,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     updates: dict[str, object] = {key: val for key, val in field_map.items() if val is not None}
     if args.deterministic:
         updates["deterministic"] = True
+    if args.grad_checkpoint is not None:
+        updates["model"] = base_cfg.model.model_copy(
+            update={"grad_checkpointing": bool(args.grad_checkpoint)}
+        )
 
     if args.live_plot or args.no_png or args.max_points is not None:
         mon_updates: dict[str, object] = {
@@ -151,12 +163,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Re-validate cross-field constraints (e.g., seq_len % chunk_size) after CLI overrides
     cfg = Phase2TrainConfig.model_validate(cfg.model_dump())
 
+    resolved_dev = get_device(None if args.device == "auto" else args.device)
+    spec = probe_device(resolved_dev)
+    if int(os.environ.get("RANK", "0").strip() or "0") == 0:
+        print(
+            f"[mnemos-train-p2] device={resolved_dev} | dtype={spec.amp_dtype} | "
+            f"compile={cfg.compile_model} | grad_ckpt={cfg.model.grad_checkpointing} | "
+            f"batch_size={cfg.batch_size} | grad_accum={cfg.grad_accum_steps}",
+            flush=True,
+        )
+
     try:
         result = train_phase2(
             args.shard_dir,
             args.output_dir,
             config=cfg,
-            device=None if args.device == "auto" else args.device,
+            device=resolved_dev,
             resume_from=args.resume,
             val_split=args.val_split,
             code_shard_dir=args.code_shard_dir,

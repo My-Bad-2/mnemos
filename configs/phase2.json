@@ -2,6 +2,7 @@
   "run_name": "mnemos-p2-mixer-25m",
   "seed": 1337,
   "total_bytes": null,
+  "epochs": null,
   "max_steps": null,
   "seq_len": 1024,
   "batch_size": 64,
@@ -20,7 +21,7 @@
   "log_every_steps": 20,
   "eval_every_steps": 250,
   "checkpoint_every_steps": 1000,
-  "keep_last_checkpoints": 3,
+  "keep_last_checkpoints": null,
   "prefetch_batches": 2,
   "compile_model": true,
   "deterministic": false,
@@ -48,8 +49,8 @@
     "update_every_steps": 10,
     "min_refresh_sec": 0.25,
     "ema_alpha": 0.08,
-    "max_points": 2000,
-    "window_title": "MNEMOS · Phase 2 Fast-Weight Mixer (25.4M)",
+    "max_points": null,
+    "window_title": "MNEMOS — Phase 2 Training Telemetry",
     "figsize": [12.5, 7.5]
   }
 }

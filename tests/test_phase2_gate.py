@@ -122,7 +122,7 @@ def test_phase2_end_to_end_gate_and_eval_p2_cli(tmp_path: Path) -> None:
         shard_dir,
         out_dir,
         config=cfg,
-        device="cpu",
+        device="cuda",
         phase1_english_bpb=1.8028,
     )
     assert res.unrecovered_spikes == 0
@@ -147,7 +147,7 @@ def test_phase2_end_to_end_gate_and_eval_p2_cli(tmp_path: Path) -> None:
             "--batch-size",
             "8",
             "--device",
-            "cpu",
+            "cuda",
             "--out",
             str(eval_out),
         ]

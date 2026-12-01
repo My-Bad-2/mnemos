@@ -29,11 +29,12 @@ def test_atomic_checkpoint_roundtrip_weights_optim_and_rng(tmp_path: Path) -> No
     np_rng = seed_everything(99, deterministic=True)
     cfg = EngineConfig(d_model=16, n_heads=2, head_dim=8, optim=OptimConfig(lr=5e-2))
 
-    model = Linear(16, 16, bias=True, use_muon=True)
+    dev = torch.device("cuda")
+    model = Linear(16, 16, bias=True, use_muon=True).to(dev)
     opt = build_optimizer(model, cfg.optim)
 
-    x = torch.randn(8, 16)
-    y = torch.randn(8, 16)
+    x = torch.randn(8, 16, device=dev)
+    y = torch.randn(8, 16, device=dev)
     opt.zero_grad()
     F.mse_loss(model(x), y).backward()
     opt.step()
@@ -66,7 +67,7 @@ def test_atomic_checkpoint_roundtrip_weights_optim_and_rng(tmp_path: Path) -> No
     opt.step()
 
     # Load into fresh model & optimizer and verify bit-exact resume
-    fresh_model = Linear(16, 16, bias=True, use_muon=True)
+    fresh_model = Linear(16, 16, bias=True, use_muon=True).to(dev)
     fresh_opt = build_optimizer(fresh_model, cfg.optim)
     fresh_rng = np.random.default_rng(0)
 
@@ -76,6 +77,7 @@ def test_atomic_checkpoint_roundtrip_weights_optim_and_rng(tmp_path: Path) -> No
         expected_config=cfg,
         optimizer=fresh_opt,
         np_rng=fresh_rng,
+        device=dev,
     )
     assert bundle.meta == meta
     assert random.random() == expected_py

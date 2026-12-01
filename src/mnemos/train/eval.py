@@ -25,11 +25,11 @@ import torch.nn.functional as F
 
 from mnemos.data.loader import ByteWindowLoader
 from mnemos.device import autocast_ctx, probe_device
-from mnemos.models.ngram import LN2, ByteBigram
+from mnemos.models.bigram import LN2, ByteBigram
 
 if TYPE_CHECKING:
     from mnemos.data.loader import ShardCorpus
-    from mnemos.models.ngram import ByteMLP
+    from mnemos.models.mlp import ByteMLP
 
 BIGRAM_MIN_REDUCTION_OVER_UNIGRAM: float = 0.15  # >= 15% lower BPB than unigram entropy
 MLP_MIN_REDUCTION_OVER_BIGRAM: float = 0.10  # >= 10% lower BPB than bigram
@@ -110,7 +110,7 @@ def evaluate_mlp_bpb(
     corpus: ShardCorpus,
     *,
     batch_size: int = 1024,
-    device: torch.device | str = "cpu",
+    device: torch.device | str = "cuda",
     max_bytes: int | None = None,
     use_autocast: bool = False,
 ) -> EvalResult:
@@ -137,7 +137,7 @@ def evaluate_mlp_bpb(
         device=dev,
     )
 
-    acc_dtype = torch.float32 if dev.type == "tpu" else torch.float64
+    acc_dtype = torch.float64
     total_nats_t = torch.zeros((), device=dev, dtype=acc_dtype)
     total_bytes = 0
     t0 = time.perf_counter()
@@ -192,7 +192,7 @@ def evaluate_phase1_gate(
     corpus: ShardCorpus,
     *,
     batch_size: int = 1024,
-    device: torch.device | str = "cpu",
+    device: torch.device | str = "cuda",
     max_bytes: int | None = None,
     use_autocast: bool = False,
 ) -> Phase1GateReport:

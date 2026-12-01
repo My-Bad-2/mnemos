@@ -27,7 +27,8 @@ from mnemos.config import Phase1ModelConfig, TrainConfig
 from mnemos.data.loader import ShardCorpus
 from mnemos.device import get_device
 from mnemos.io.checkpoint import load_safetensors_to_device
-from mnemos.models.ngram import ByteBigram, ByteMLP
+from mnemos.models.bigram import ByteBigram
+from mnemos.models.mlp import ByteMLP
 from mnemos.runtime import ResourceScope, SignalInterrupt
 from mnemos.train.eval import (
     evaluate_bigram_bpb,
@@ -83,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mlp-config", type=Path, default=None, help="Optional Phase1ModelConfig or TrainConfig JSON.")
     parser.add_argument("--batch-size", type=int, default=1024)
     parser.add_argument("--max-bytes", type=int, default=None)
-    parser.add_argument("--device", default="auto")
+    parser.add_argument("--device", default="auto", help="CUDA device: auto, cuda, cuda:N.")
     parser.add_argument("--autocast", action="store_true", help="Enable backend autocast during MLP eval.")
     parser.add_argument("--out", type=Path, default=None, help="Optional path to write JSON report.")
     return parser

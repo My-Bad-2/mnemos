@@ -4,6 +4,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mnemos.train.amp import AmpGradScaler
     from mnemos.train.eval import (
         EvalResult,
         Phase1GateReport,
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from mnemos.viz.logger import JsonlMetricTailer, MetricRecord, MetricsLogger
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "AmpGradScaler": ("mnemos.train.amp", "AmpGradScaler"),
     "EvalResult": ("mnemos.train.eval", "EvalResult"),
     "Phase1GateReport": ("mnemos.train.eval", "Phase1GateReport"),
     "evaluate_bigram_bpb": ("mnemos.train.eval", "evaluate_bigram_bpb"),
@@ -60,6 +62,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "AmpGradScaler",
     "EvalResult",
     "JsonlMetricTailer",
     "LiveTrainingMonitor",

@@ -4,9 +4,10 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mnemos.nn.block import FastWeightBlock
     from mnemos.nn.ffn import SwiGLU
     from mnemos.nn.layers import ByteEmbedding, Linear, build_utf8_role_lut, utf8_roles
-    from mnemos.nn.mixer import FastWeightBlock, FastWeightMixer, MixerLayerState
+    from mnemos.nn.mixer import FastWeightMixer, MixerLayerState
     from mnemos.nn.ngram_embed import (
         HashedNGramEmbedding,
         MnemosByteEmbedding,
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "ByteEmbedding": ("mnemos.nn.layers", "ByteEmbedding"),
-    "FastWeightBlock": ("mnemos.nn.mixer", "FastWeightBlock"),
+    "FastWeightBlock": ("mnemos.nn.block", "FastWeightBlock"),
     "FastWeightMixer": ("mnemos.nn.mixer", "FastWeightMixer"),
     "HashedNGramEmbedding": ("mnemos.nn.ngram_embed", "HashedNGramEmbedding"),
     "Linear": ("mnemos.nn.layers", "Linear"),

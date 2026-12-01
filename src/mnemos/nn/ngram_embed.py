@@ -23,13 +23,11 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from mnemos.config import VOCAB_SIZE, ModeFlag, Phase2ModelConfig, SpecialByte
-from mnemos.nn import ByteEmbedding
+from mnemos.kernels import fused_ngram_hash, require_cuda
+from mnemos.nn.layers import ByteEmbedding
 
 _BOS_ID: int = int(SpecialByte.BOS)  # 256
 
-# 30-bit odd prime multipliers (u32 * mult) < 2^62 < 2^63 - 1 -> overflow.
-_HASH_MULT: int = 0x27D4EB2D  # 668,265,261 (Murmur3 avalanche odd constant)
-_MASK_32: int = 0xFFFFFFFF
 _ORDER_SEEDS: tuple[int, ...] = (
     0x165667B1,
     0x3255AED3,
@@ -59,6 +57,39 @@ _LAG_PRIMES: tuple[int, ...] = (
     0x000F42F5,  # 1,000,181
 )
 
+_NGRAM_CONST_CACHE: dict[tuple[int, tuple[int, ...]], tuple[Tensor, Tensor, Tensor]] = {}
+
+
+def _get_ngram_constants(
+    orders: tuple[int, ...], device: torch.device
+) -> tuple[Tensor, Tensor, Tensor]:
+    max_order = orders[-1]
+    if torch.compiler.is_dynamo_compiling():
+        orders_t = torch.tensor(orders, dtype=torch.int64, device=device)
+        seeds_t = torch.tensor(
+            [_ORDER_SEEDS[i % len(_ORDER_SEEDS)] for i in range(len(orders))],
+            dtype=torch.int64,
+            device=device,
+        )
+        lag_primes_t = torch.tensor(_LAG_PRIMES[:max_order], dtype=torch.int64, device=device)
+        return orders_t, seeds_t, lag_primes_t
+
+    dev_idx = device.index if device.index is not None else 0
+    key = (dev_idx, orders)
+    cached = _NGRAM_CONST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with torch.inference_mode(False), torch.no_grad():
+        orders_t = torch.tensor(orders, dtype=torch.int64, device=device)
+        seeds_t = torch.tensor(
+            [_ORDER_SEEDS[i % len(_ORDER_SEEDS)] for i in range(len(orders))],
+            dtype=torch.int64,
+            device=device,
+        )
+        lag_primes_t = torch.tensor(_LAG_PRIMES[:max_order], dtype=torch.int64, device=device)
+    _NGRAM_CONST_CACHE[key] = (orders_t, seeds_t, lag_primes_t)
+    return orders_t, seeds_t, lag_primes_t
+
 
 @dataclass(frozen=True, slots=True)
 class NGramCache:
@@ -76,23 +107,12 @@ def compute_ngram_bucket_ids(
     reset_mask: Tensor | None = None,
     cache: NGramCache | None = None,
 ) -> tuple[Tensor, NGramCache]:
-    """Compute BOS-isolated hashed n-gram bucket indices for all `orders` in parallel.
-
-    Args:
-        byte_ids: `(B, T)` integer byte/control IDs in `[0, VOCAB_SIZE)`.
-        orders: Strictly increasing n-gram lengths (e.g. `(3, 4, 5, 6)`).
-        num_buckets: Hash buckets per n-gram order (power of 2 enables fast bitmask).
-        reset_mask: Optional `(B, T)` bool mask forcing document boundaries (in addition to `BOS`).
-        cache: Optional `NGramCache` carrying the trailing `max(orders) - 1` tokens from prior steps.
-
-    Returns:
-        `(bucket_ids, next_cache)` where `bucket_ids` has shape `(B, T, len(orders))` with
-        order `k` pre-offset by `k * num_buckets` for a single fused `F.embedding` lookup.
-    """
+    """Compute BOS-isolated hashed n-gram bucket indices in a single Triton kernel."""
+    require_cuda(byte_ids, "byte_ids")
     if byte_ids.ndim != 2:
         raise ValueError(f"Expected 2-D byte_ids (B, T), got {tuple(byte_ids.shape)}.")
 
-    bsz, seq_len = byte_ids.shape
+    bsz, _seq_len = byte_ids.shape
     max_order = orders[-1]
     k_pad = max_order - 1
     if max_order > len(_LAG_PRIMES):
@@ -120,37 +140,18 @@ def compute_ngram_bucket_ids(
 
     padded_ids = torch.cat((prev_bytes, ids), dim=1)  # (B, T + K)
     padded_resets = torch.cat((prev_resets, cur_resets), dim=1)  # (B, T + K)
+    seg_ids = padded_resets.to(torch.int32).cumsum(dim=1)
+    orders_t, seeds_t, lag_primes_t = _get_ngram_constants(orders, ids.device)
 
-    # Segment IDs increment at every BOS / reset boundary -> lags from earlier docs are masked cleanly
-    seg_ids = padded_resets.to(torch.long).cumsum(dim=1)
-    cur_seg = seg_ids[:, k_pad : k_pad + seq_len]
-
-    # Pre-extract masked lag tokens (lag 0 = current byte, lag j = j bytes back)
-    masked_lags: list[Tensor] = []
-    for lag in range(max_order):
-        start = k_pad - lag
-        tok = padded_ids[:, start : start + seq_len]
-        if lag == 0:
-            masked_lags.append(tok)
-        else:
-            lag_seg = seg_ids[:, start : start + seq_len]
-            masked_lags.append(torch.where(lag_seg == cur_seg, tok, _BOS_ID))
-
-    is_pow2 = (num_buckets & (num_buckets - 1)) == 0
-    bucket_mask = num_buckets - 1
-    order_indices: list[Tensor] = []
-
-    for order_idx, n in enumerate(orders):
-        h = torch.full_like(ids, _ORDER_SEEDS[order_idx % len(_ORDER_SEEDS)])
-        for lag in range(n):
-            mixed = ((masked_lags[lag] + 1) * _LAG_PRIMES[lag]) & _MASK_32
-            h = ((h ^ mixed) * _HASH_MULT) & _MASK_32
-        # Final avalanche xor-shift before bucket projection
-        h = ((h ^ (h >> 16)) * _HASH_MULT) & _MASK_32
-        bucket = (h & bucket_mask) if is_pow2 else torch.remainder(h, num_buckets)
-        order_indices.append(bucket + order_idx * num_buckets)
-
-    stacked = torch.stack(order_indices, dim=-1)  # (B, T, M)
+    stacked = fused_ngram_hash(
+        padded_ids,
+        seg_ids,
+        orders_t,
+        seeds_t,
+        lag_primes_t,
+        k_pad=k_pad,
+        num_buckets=num_buckets,
+    )
     next_cache = NGramCache(
         prev_bytes=padded_ids[:, -k_pad:].detach(),
         prev_resets=padded_resets[:, -k_pad:].detach(),
@@ -159,11 +160,7 @@ def compute_ngram_bucket_ids(
 
 
 class HashedNGramEmbedding(nn.Module):
-    """Fused multi-order hashed n-gram byte embedding (n=3,4,5,6 x 4096 buckets).
-
-    Packs all n-gram tables into a single contiguous `(len(orders) * num_buckets, d_model)`
-    embedding matrix so all orders execute in one fused gather kernel.
-    """
+    """Fused multi-order hashed n-gram byte embedding (`n=3,4,5,6 x 4096` buckets)."""
 
     def __init__(
         self,
@@ -186,7 +183,6 @@ class HashedNGramEmbedding(nn.Module):
         self.d_model = d_model
         self.orders = orders
         self.num_buckets = num_buckets
-        # Scale init_std by 1/sqrt(len(orders)) so summed n-gram variance stays well-conditioned
         self.init_std = init_std / math.sqrt(len(orders))
 
         self.table = nn.Embedding(len(orders) * num_buckets, d_model)
@@ -212,14 +208,17 @@ class HashedNGramEmbedding(nn.Module):
             reset_mask=reset_mask,
             cache=cache,
         )
-
-        # Single fused gather: (B, T, M, D) -> sum over M -> (B, T, D)
-        emb = F.embedding(bucket_ids, self.table.weight).sum(dim=2)
+        bsz, seq_len, num_orders = bucket_ids.shape
+        emb = F.embedding_bag(
+            bucket_ids.reshape(bsz * seq_len, num_orders),
+            self.table.weight,
+            mode="sum",
+        ).view(bsz, seq_len, self.d_model)
         return emb, next_cache
 
 
 class MnemosByteEmbedding(nn.Module):
-    """ByteEmbedding (byte + UTF-8 role + provenance) + Hashed N-grams"""
+    """ByteEmbedding (byte + UTF-8 role + provenance) + Hashed N-grams."""
 
     def __init__(
         self,

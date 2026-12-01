@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from mnemos.config import Phase1ModelConfig
+from mnemos.kernels import fused_ce_z_loss, require_cuda
 from mnemos.models.bigram import LN2
 
 if TYPE_CHECKING:
@@ -82,6 +83,7 @@ class ByteMLP(nn.Module):
 
     def forward(self, context: Tensor) -> Tensor:
         """Maps `(B, context_len)` byte IDs to `(B, vocab_size)` next-byte logits."""
+        require_cuda(context, "context")
         if context.ndim != 2 or context.shape[1] != self.config.context_len:
             raise ValueError(
                 f"Expected context shape (B, {self.config.context_len}), got {tuple(context.shape)}."
@@ -95,7 +97,7 @@ class ByteMLP(nn.Module):
     def compute_loss(
         self, context: Tensor, target: Tensor, *, z_loss_weight: float = 0.0
     ) -> ByteMLPLoss:
-        """Compute cross-entropy (nats), optional z-loss, and bits-per-byte (BPB)."""
+        """Compute cross-entropy (nats), optional z-loss, and bits-per-byte (BPB) in Triton."""
         if z_loss_weight < 0.0:
             raise ValueError(f"z_loss_weight must be non-negative, got {z_loss_weight}.")
         if target.shape != (context.shape[0],):
@@ -104,12 +106,7 @@ class ByteMLP(nn.Module):
             )
 
         logits = self.forward(context)
-        logits_acc = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
-        log_z = torch.logsumexp(logits_acc, dim=-1)
-        target_idx = target.to(device=logits.device, dtype=torch.long)
-        target_logits = logits_acc.gather(dim=-1, index=target_idx.unsqueeze(-1)).squeeze(-1)
-        ce_loss = (log_z - target_logits).mean()
-        z_loss = log_z.square().mean()
+        weights = torch.ones((logits.shape[0],), device=logits.device, dtype=torch.float32)
+        ce_loss, z_loss, _ = fused_ce_z_loss(logits, target, weights)
         total_loss = ce_loss + z_loss_weight * z_loss if z_loss_weight > 0.0 else ce_loss
-        bpb = ce_loss / LN2
-        return ByteMLPLoss(total_loss=total_loss, ce_loss=ce_loss, z_loss=z_loss, bpb=bpb)
+        return ByteMLPLoss(total_loss=total_loss, ce_loss=ce_loss, z_loss=z_loss, bpb=ce_loss / LN2)

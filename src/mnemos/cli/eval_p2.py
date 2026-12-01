@@ -83,7 +83,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional sequence cap for memory-utilization probe (default: unlimited).",
     )
-    parser.add_argument("--device", default="auto")
+    parser.add_argument("--device", default="auto", help="CUDA device: auto, cuda, cuda:N.")
+    parser.add_argument(
+        "--autocast",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable CUDA autocast during evaluation (default: enabled).",
+    )
     parser.add_argument("--parity-probe", action="store_true", help="Run 1x/4x STATE parity probe.")
     parser.add_argument("--sample-probe", action="store_true", help="Run 200-byte word validity probe.")
     parser.add_argument("--out", type=Path, default=None, help="Optional path to write JSON report.")
@@ -95,7 +101,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     dev = get_device(None if args.device == "auto" else args.device)
     spec = probe_device(dev)
     configure_backend(spec)
-    use_amp = dev.type in {"cuda", "tpu"}
+    use_amp = (
+        (spec.supports_bf16 or spec.supports_fp16)
+        if args.autocast is None
+        else bool(args.autocast)
+    )
 
     ckpt = args.checkpoint
     weights_file = ckpt / "weights.safetensors" if ckpt.is_dir() else ckpt

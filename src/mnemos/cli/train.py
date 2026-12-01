@@ -60,13 +60,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-size",
         type=int,
         default=None,
-        help="Batch size (default: 4096 on CUDA/TPU, 256 on CPU).",
+        help="Batch size (default: 4096).",
     )
     parser.add_argument(
         "--window-chunk-len",
         type=int,
         default=None,
-        help="Contiguous bytes per sampled span unfolded into windows (default: 64 on CUDA/TPU when divisible, 1 on CPU).",
+        help="Contiguous bytes per sampled span unfolded into windows (default: 64 when divisible).",
     )
     parser.add_argument("--lr", type=float, default=3e-3)
     parser.add_argument("--seed", type=int, default=1337)
@@ -98,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional byte cap for mid-run val evals (default: unlimited).",
     )
     parser.add_argument("--resume", type=Path, default=None, help="Checkpoint directory to resume from.")
-    parser.add_argument("--device", default="auto", help="Device: auto, cpu, cuda, tpu.")
+    parser.add_argument("--device", default="auto", help="CUDA device: auto, cuda, cuda:N.")
     parser.add_argument(
         "--compile",
         action="store_true",
@@ -152,13 +152,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if updates:
             cfg = cfg.model_copy(update=updates)
     else:
-        is_accel = resolved_dev.type in {"cuda", "tpu"}
         context_len = args.context_len if args.context_len is not None else 8
-        batch_size = args.batch_size if args.batch_size is not None else (4096 if is_accel else 256)
+        batch_size = args.batch_size if args.batch_size is not None else 4096
         window_chunk_len = (
             args.window_chunk_len
             if args.window_chunk_len is not None
-            else (64 if (is_accel and batch_size >= 256 and batch_size % 64 == 0) else 1)
+            else (64 if (batch_size >= 256 and batch_size % 64 == 0) else 1)
         )
         cfg = TrainConfig(
             run_name=args.run_name,

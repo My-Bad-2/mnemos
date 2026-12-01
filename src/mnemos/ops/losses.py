@@ -22,13 +22,14 @@ import torch
 from torch import Tensor, nn
 
 from mnemos.config import ModeFlag, SpecialByte, source_loss_weights
+from mnemos.kernels import fused_ce_z_loss, require_cuda
 
 _INV_LN2: float = 1.0 / math.log(2.0)
 
 
 @dataclass(frozen=True, slots=True)
 class ByteLossOutput:
-    """Structured loss outputs; all scalars stay on-device."""
+    """Structured loss outputs; all scalars stay on CUDA."""
 
     total: Tensor
     ce_loss: Tensor
@@ -39,7 +40,7 @@ class ByteLossOutput:
 
 
 def _build_mode_weight_matrix() -> Tensor:
-    """Return a [2, 8] lookup table indexed by (ModeFlag, SourceTag)."""
+    """Return a `[2, 8]` lookup table indexed by `(ModeFlag, SourceTag)`."""
     return torch.tensor(
         [
             source_loss_weights(ModeFlag.FACTUAL),
@@ -59,15 +60,8 @@ def byte_cross_entropy_with_z_loss(
     z_loss_weight: float = 1e-4,
     ignore_index: int = int(SpecialByte.PAD),
 ) -> ByteLossOutput:
-    """Single-pass logsumexp cross-entropy + z-loss with bit-exact zero-gradient provenance masking.
-
-    Shapes:
-        logits: (B, T, V)
-        targets: (B, T)
-        source_tags: optional (B, T) of `SourceTag` indices
-        mode: scalar ModeFlag/int/0-D Tensor or per-sample 1-D `(B,)` Tensor
-        mode_weight_table: optional pre-allocated (2, 8) device buffer to avoid H2D copies.
-    """
+    """Fused Triton logsumexp cross-entropy + z-loss with exact zero-gradient provenance masking."""
+    require_cuda(logits, "logits")
     if logits.ndim != 3:
         raise ValueError(f"Expected logits of shape (B, T, V), got {tuple(logits.shape)}.")
     if targets.shape != logits.shape[:2]:
@@ -82,9 +76,8 @@ def byte_cross_entropy_with_z_loss(
         raise ValueError(f"z_loss_weight must be non-negative, got {z_loss_weight}.")
 
     compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
-    logits_f = logits.to(compute_dtype)
-
     valid_mask = targets.ne(ignore_index)
+
     if source_tags is not None:
         table = (
             mode_weight_table.to(device=logits.device, dtype=compute_dtype)
@@ -93,8 +86,7 @@ def byte_cross_entropy_with_z_loss(
         )
         tags_long = source_tags.to(device=logits.device, dtype=torch.long)
         if isinstance(mode, (int, ModeFlag)):
-            mode_i = int(ModeFlag(mode))
-            tag_weights = table[mode_i][tags_long]
+            tag_weights = table[int(ModeFlag(mode))][tags_long]
         else:
             mode_idx = mode.to(device=logits.device, dtype=torch.long)
             if mode_idx.ndim == 0:
@@ -109,28 +101,13 @@ def byte_cross_entropy_with_z_loss(
     else:
         weights = valid_mask.to(compute_dtype)
 
-    # Guard out-of-range ignore_index (e.g., -100) before gather.
-    safe_targets = torch.where(valid_mask, targets.to(torch.long), 0)
-
-    # Single logsumexp pass feeds both cross-entropy and z-loss
-    lse = torch.logsumexp(logits_f, dim=-1)
-    target_logits = logits_f.gather(dim=-1, index=safe_targets.unsqueeze(-1)).squeeze(-1)
-    raw_ce = lse - target_logits
-
-    # Scalar 0.0 broadcast avoids zeros_like allocations and enforces exact 0.0 gradients
-    active = weights > 0.0
-    per_byte_ce = torch.where(active, raw_ce, 0.0)
-
+    ce_loss, z_raw, per_byte_ce = fused_ce_z_loss(logits, targets, weights)
     active_weight = weights.sum()
-    denom = active_weight.clamp_min(1.0)
-    ce_loss = (per_byte_ce * weights).sum() / denom
-
     if z_loss_weight != 0.0:
-        masked_z = torch.where(active, lse.square() * weights, 0.0)
-        z_loss = masked_z.sum() / denom
+        z_loss = z_raw
         total = ce_loss + z_loss_weight * z_loss
     else:
-        z_loss = logits_f.new_zeros(())
+        z_loss = ce_loss.new_zeros(())
         total = ce_loss
 
     return ByteLossOutput(

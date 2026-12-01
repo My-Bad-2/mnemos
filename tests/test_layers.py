@@ -37,7 +37,7 @@ def test_utf8_role_lut_rfc3629_exact_coverage() -> None:
 def test_utf8_roles_on_latin_accented_and_multibyte_text() -> None:
     # "café über € 😀": ASCII, 2-byte (é, ü), 3-byte (€), 4-byte (😀)
     raw = "é€😀".encode()
-    ids = torch.tensor(list(raw), dtype=torch.long)
+    ids = torch.tensor(list(raw), device="cuda", dtype=torch.long)
     roles = utf8_roles(ids).tolist()
     assert roles == [
         UTF8Role.LEAD_2,
@@ -68,15 +68,15 @@ def test_linear_init_modes_meta_reset_and_gradcheck() -> None:
     # Meta-device + reset_parameters check (FSDP2 readiness)
     with torch.device("meta"):
         meta_lin = Linear(8, 8, bias=True)
-    mat_lin = meta_lin.to_empty(device="cpu")
+    mat_lin = meta_lin.to_empty(device="cuda")
     mat_lin.reset_parameters()
     assert torch.isfinite(mat_lin.weight).all()
     assert mat_lin.bias is not None
     assert torch.count_nonzero(mat_lin.bias).item() == 0
 
     # Double-precision gradcheck
-    lin64 = Linear(6, 5, bias=True).double()
-    x = torch.randn(2, 4, 6, dtype=torch.float64, requires_grad=True)
+    lin64 = Linear(6, 5, bias=True).double().cuda()
+    x = torch.randn(2, 4, 6, device="cuda", dtype=torch.float64, requires_grad=True)
     assert torch.autograd.gradcheck(
         lambda a: lin64(a),
         (x,),
@@ -88,15 +88,19 @@ def test_linear_init_modes_meta_reset_and_gradcheck() -> None:
 
 @pytest.mark.eng
 def test_byte_embedding_broadcast_parity_and_gradients() -> None:
-    emb = ByteEmbedding(d_model=32)
+    emb = ByteEmbedding(d_model=32).cuda()
     assert "utf8_role_lut" not in emb.state_dict()  # non-persistent buffer
 
-    ids = torch.tensor([[ord("h"), ord("i"), int(SpecialByte.EOS)]], dtype=torch.long)
+    ids = torch.tensor([[ord("h"), ord("i"), int(SpecialByte.EOS)]], device="cuda", dtype=torch.long)
     explicit_doc = torch.full_like(ids, int(SourceTag.DOCUMENT))
 
     # Default (source_tags=None) must match explicit DOCUMENT tags identically
     out_default = emb(ids, mode=ModeFlag.FACTUAL)
-    out_explicit = emb(ids, source_tags=explicit_doc, mode=torch.tensor(int(ModeFlag.FACTUAL)))
+    out_explicit = emb(
+        ids,
+        source_tags=explicit_doc,
+        mode=torch.tensor(int(ModeFlag.FACTUAL), device="cuda"),
+    )
     assert torch.equal(out_default, out_explicit)
 
     # All four embedding tables must receive gradients even when source/mode start at zero

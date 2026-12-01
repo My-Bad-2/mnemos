@@ -26,7 +26,7 @@ def test_hashed_ngram_param_count_and_bucket_dispersion() -> None:
         b"The MNEMOS fast-weight mixer processes raw UTF-8 byte streams without tokenizers. "
         b"Rolling n-gram hashes capture local morphology across English, French, German, code, and math."
     )
-    ids = torch.tensor([list(prose)], dtype=torch.long)
+    ids = torch.tensor([list(prose)], device="cuda", dtype=torch.long)
     buckets, _ = compute_ngram_bucket_ids(ids, orders=(3, 4, 5, 6), num_buckets=4096)
     assert buckets.shape == (1, len(prose), 4)
 
@@ -43,11 +43,11 @@ def test_hashed_ngram_param_count_and_bucket_dispersion() -> None:
 def test_hashed_ngram_bos_isolation_prevents_cross_document_bleed() -> None:
     bos = int(SpecialByte.BOS)
     doc_shared = list(b"Shared second document starting right after BOS.")
-    seq_a = torch.tensor([[bos, *b"First document alpha 123456!", bos, *doc_shared]], dtype=torch.long)
-    seq_b = torch.tensor([[bos, *b"Totally different prefix xyz", bos, *doc_shared]], dtype=torch.long)
+    seq_a = torch.tensor([[bos, *b"First document alpha 123456!", bos, *doc_shared]], device="cuda", dtype=torch.long)
+    seq_b = torch.tensor([[bos, *b"Totally different prefix xyz", bos, *doc_shared]], device="cuda", dtype=torch.long)
 
     torch.manual_seed(0)
-    emb = MnemosByteEmbedding(d_model=64, ngram_orders=(3, 4, 5, 6), ngram_buckets=256)
+    emb = MnemosByteEmbedding(d_model=64, ngram_orders=(3, 4, 5, 6), ngram_buckets=256).cuda()
     out_a, _ = emb(seq_a)
     out_b, _ = emb(seq_b)
 
@@ -63,10 +63,11 @@ def test_mnemos_byte_embedding_streaming_matches_full_sequence_bit_exact() -> No
             [bos, *b"Hello MNEMOS!", bos, *b"Second doc with caf\xc3\xa9."],
             [bos, *b"def f(x): return x+1", bos, *b"x^2 + y^2 = z^2"],
         ],
+        device="cuda",
         dtype=torch.long,
     )
     torch.manual_seed(7)
-    emb = MnemosByteEmbedding(d_model=48, ngram_orders=(3, 4, 5, 6), ngram_buckets=512)
+    emb = MnemosByteEmbedding(d_model=48, ngram_orders=(3, 4, 5, 6), ngram_buckets=512).cuda()
 
     full_out, full_cache = emb(seq)
 
@@ -93,8 +94,8 @@ def test_mnemos_byte_embedding_streaming_matches_full_sequence_bit_exact() -> No
 @pytest.mark.eng
 def test_mnemos_byte_embedding_gradients_and_fullgraph_compile() -> None:
     torch.manual_seed(13)
-    emb = MnemosByteEmbedding(d_model=32, ngram_orders=(3, 4, 5, 6), ngram_buckets=128)
-    ids = torch.randint(0, 260, (4, 32), dtype=torch.long)
+    emb = MnemosByteEmbedding(d_model=32, ngram_orders=(3, 4, 5, 6), ngram_buckets=128).cuda()
+    ids = torch.randint(0, 260, (4, 32), device="cuda", dtype=torch.long)
 
     out, _ = emb(ids)
     out.square().mean().backward()

@@ -10,8 +10,8 @@ from safetensors.torch import load_file as load_safetensors_torch
 from mnemos.cli.train import main as train_cli_main
 from mnemos.config import DataBucket, LicenseClass, MonitorConfig, Phase1ModelConfig, TrainConfig
 from mnemos.data.sharding import ByteShardBuilder, RawDocument
-from mnemos.train.logger import JsonlMetricTailer
 from mnemos.train.loop import cosine_warmup_lr, train_phase1
+from mnemos.viz.logger import JsonlMetricTailer
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -93,7 +93,7 @@ def test_phase1_end_to_end_gate_and_artifacts(tmp_path: Path) -> None:
         monitor=MonitorConfig(enabled=False, save_png=True, png_dpi=100),
     )
 
-    result = train_phase1(shard_dir, out_dir, config=cfg, device="cpu")
+    result = train_phase1(shard_dir, out_dir, config=cfg, device="cuda")
     assert result.gate_report.bigram_gate_passed is True
     assert result.gate_report.mlp_gate_passed is True
     assert result.gate_report.passed is True
@@ -108,8 +108,8 @@ def test_phase1_end_to_end_gate_and_artifacts(tmp_path: Path) -> None:
 
 
 @pytest.mark.bpb
-def test_phase1_exact_cpu_resume_identical_next_step_loss_and_weights(tmp_path: Path) -> None:
-    """Phase 1 Gate #4: Exact resume produces bit-identical next-step loss and final weights on CPU."""
+def test_phase1_exact_cuda_resume_identical_next_step_loss_and_weights(tmp_path: Path) -> None:
+    """Phase 1 Gate #4: Exact resume produces bit-identical next-step loss and final weights on CUDA."""
     shard_dir = _build_phase1_fixture_shards(tmp_path)
     cfg = TrainConfig(
         run_name="p1-resume-test",
@@ -127,14 +127,14 @@ def test_phase1_exact_cpu_resume_identical_next_step_loss_and_weights(tmp_path: 
 
     # Run A: uninterrupted 20 steps (saves step_0000010 along the way)
     run_a_dir = tmp_path / "run_a"
-    res_a = train_phase1(shard_dir, run_a_dir, config=cfg, device="cpu")
+    res_a = train_phase1(shard_dir, run_a_dir, config=cfg, device="cuda")
     recs_a = [r for r in JsonlMetricTailer(res_a.metrics_path).poll() if r.event == "train"]
     step11_a = next(r for r in recs_a if r.step == 11)
 
     # Run B: resume from Run A's step_0000010 checkpoint and run steps 11..20
     run_b_dir = tmp_path / "run_b"
     ckpt_10 = run_a_dir / "checkpoints" / "step_0000010"
-    res_b = train_phase1(shard_dir, run_b_dir, config=cfg, device="cpu", resume_from=ckpt_10)
+    res_b = train_phase1(shard_dir, run_b_dir, config=cfg, device="cuda", resume_from=ckpt_10)
     recs_b = [r for r in JsonlMetricTailer(res_b.metrics_path).poll() if r.event == "train"]
     step11_b = next(r for r in recs_b if r.step == 11)
 
@@ -171,7 +171,7 @@ def test_mnemos_train_cli_smoke(tmp_path: Path) -> None:
             "--ckpt-every",
             "140",
             "--device",
-            "cpu",
+            "cuda",
         ]
     )
     assert rc == 0

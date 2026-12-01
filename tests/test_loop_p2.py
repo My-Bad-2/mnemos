@@ -16,8 +16,8 @@ from mnemos.config import (
     Phase2TrainConfig,
 )
 from mnemos.data.sharding import ByteShardBuilder, RawDocument
-from mnemos.train.logger import JsonlMetricTailer
 from mnemos.train.loop_p2 import train_phase2
+from mnemos.viz.logger import JsonlMetricTailer
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -66,7 +66,7 @@ def _build_p2_smoke_shards(tmp_path: Path) -> Path:
 
 
 @pytest.mark.bpb
-def test_phase2_exact_cpu_resume_with_muon_and_adamw(tmp_path: Path) -> None:
+def test_phase2_exact_cuda_resume_with_muon_and_adamw(tmp_path: Path) -> None:
     shard_dir = _build_p2_smoke_shards(tmp_path)
     m_cfg = Phase2ModelConfig(
         d_model=32,
@@ -100,13 +100,13 @@ def test_phase2_exact_cpu_resume_with_muon_and_adamw(tmp_path: Path) -> None:
     )
 
     run_a = tmp_path / "run_a"
-    res_a = train_phase2(shard_dir, run_a, config=cfg, device="cpu")
+    res_a = train_phase2(shard_dir, run_a, config=cfg, device="cuda")
     recs_a = [r for r in JsonlMetricTailer(res_a.metrics_path).poll() if r.event == "train"]
     step5_a = next(r for r in recs_a if r.step == 5)
 
     run_b = tmp_path / "run_b"
     ckpt_4 = run_a / "checkpoints" / "step_0000004"
-    res_b = train_phase2(shard_dir, run_b, config=cfg, device="cpu", resume_from=ckpt_4)
+    res_b = train_phase2(shard_dir, run_b, config=cfg, device="cuda", resume_from=ckpt_4)
     recs_b = [r for r in JsonlMetricTailer(res_b.metrics_path).poll() if r.event == "train"]
     step5_b = next(r for r in recs_b if r.step == 5)
 
@@ -152,7 +152,7 @@ def test_phase2_train_saves_gate_report_and_training_curve(tmp_path: Path) -> No
         monitor=MonitorConfig(enabled=False, save_png=True, png_dpi=100),
     )
 
-    res = train_phase2(shard_dir, out_dir, config=cfg, device="cpu")
+    res = train_phase2(shard_dir, out_dir, config=cfg, device="cuda")
     assert res.steps_completed == 12
     assert res.unrecovered_spikes == 0
     assert res.curve_png is not None
@@ -182,7 +182,7 @@ def test_mnemos_train_p2_cli_smoke_builds_25m_and_runs_1_step(tmp_path: Path) ->
             "1",
             "--no-compile",
             "--device",
-            "cpu",
+            "cuda",
         ]
     )
     assert rc in {0, 1}

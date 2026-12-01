@@ -15,14 +15,14 @@ Copyright [2026] [Yash Verma]
 
 from __future__ import annotations
 
-import torch.nn.functional as F
 from torch import Tensor, nn
 
+from mnemos.kernels import fused_swiglu
 from mnemos.nn.layers import Linear
 
 
 class SwiGLU(nn.Module):
-    """Fused SwiGLU feedforward block: `down(SiLU(a) * b)` with a single `d -> 2*hidden` GEMM."""
+    """Fused Triton SwiGLU feedforward block over a single `d -> 2*hidden` GEMM."""
 
     def __init__(self, d_model: int, hidden_dim: int, *, residual_depth: int | None = None) -> None:
         super().__init__()
@@ -43,5 +43,4 @@ class SwiGLU(nn.Module):
         self.down_proj.reset_parameters()
 
     def forward(self, x: Tensor) -> Tensor:
-        a, b = self.gate_up_proj(x).chunk(2, dim=-1)
-        return self.down_proj(F.silu(a) * b)
+        return self.down_proj(fused_swiglu(self.gate_up_proj(x)))

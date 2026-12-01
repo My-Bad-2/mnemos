@@ -19,91 +19,25 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast, overload
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from mnemos.config import ModeFlag, Phase2ModelConfig, SpecialByte
+from mnemos.kernels import fused_ce_z_loss, require_cuda
 from mnemos.models.bigram import LN2
+from mnemos.nn.block import FastWeightBlock
 from mnemos.nn.layers import Linear
-from mnemos.nn.mixer import FastWeightBlock, MixerLayerState
 from mnemos.nn.ngram_embed import MnemosByteEmbedding, NGramCache
-from mnemos.ops.delta_rule import FlaVarlenMeta, is_fla_available, prepare_fla_varlen
+from mnemos.ops.delta_rule import FlaVarlenMeta, prepare_fla_varlen
 from mnemos.ops.losses import _build_mode_weight_matrix
-from mnemos.ops.norms import RMSNorm, rms_norm
+from mnemos.ops.norms import RMSNorm
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
+    from mnemos.nn.mixer import MixerLayerState
     from mnemos.ops.delta_rule import DeltaRuleMode
 
 _BOS_ID: int = int(SpecialByte.BOS)  # 256
 _PAD_ID: int = int(SpecialByte.PAD)  # 258
-
-_COMPILED_LOSS_TAIL_CACHE: dict[
-    tuple[bool, float, float], Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor]]
-] = {}
-
-
-def _loss_tail_core(
-    hidden: Tensor,
-    final_norm_w: Tensor,
-    lm_head_w: Tensor,
-    targets: Tensor,
-    *,
-    ignore_bos_targets: bool,
-    z_loss_weight: float,
-    eps: float,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    logits = F.linear(rms_norm(hidden, final_norm_w, eps), lm_head_w)
-    logits_acc = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
-    tgt = targets.to(torch.long)
-    valid = (tgt < _BOS_ID) if ignore_bos_targets else tgt.ne(_PAD_ID)
-    safe_tgt = torch.where(valid, tgt, 0)
-    log_z = torch.logsumexp(logits_acc, dim=-1)
-    tgt_logits = logits_acc.gather(dim=-1, index=safe_tgt.unsqueeze(-1)).squeeze(-1)
-    raw_ce = log_z - tgt_logits
-
-    ce_per_tok = torch.where(valid, raw_ce, 0.0)
-    z_per_tok = torch.where(valid, log_z.square(), 0.0)
-    active_tokens = valid.sum()
-    denom = active_tokens.to(dtype=logits_acc.dtype).clamp_min(1.0)
-    ce_loss = ce_per_tok.sum() / denom
-    z_loss = z_per_tok.sum() / denom
-    total_loss = ce_loss + z_loss_weight * z_loss if z_loss_weight > 0.0 else ce_loss
-    bpb = ce_loss / LN2
-    return total_loss, ce_loss, z_loss, bpb, active_tokens
-
-
-def _get_compiled_loss_tail(
-    ignore_bos_targets: bool,
-    z_loss_weight: float,
-    eps: float,
-) -> Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor]]:
-    key = (ignore_bos_targets, z_loss_weight, eps)
-    cached = _COMPILED_LOSS_TAIL_CACHE.get(key)
-    if cached is not None:
-        return cached
-
-    def _fn(
-        hidden: Tensor,
-        final_norm_w: Tensor,
-        lm_head_w: Tensor,
-        targets: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        return _loss_tail_core(
-            hidden,
-            final_norm_w,
-            lm_head_w,
-            targets,
-            ignore_bos_targets=ignore_bos_targets,
-            z_loss_weight=z_loss_weight,
-            eps=eps,
-        )
-
-    compiled = torch.compile(_fn, fullgraph=True, dynamic=False)
-    _COMPILED_LOSS_TAIL_CACHE[key] = compiled
-    return compiled
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,13 +176,13 @@ class MnemosMixerLM(nn.Module):
         scan_mode: DeltaRuleMode = "auto",
         return_cache: bool = False,
     ) -> tuple[Tensor, NGramCache | None, list[MixerLayerState]]:
+        require_cuda(input_ids, "input_ids")
         if input_ids.ndim != 2:
             raise ValueError(f"Expected 2-D input_ids (B, T), got {tuple(input_ids.shape)}")
 
         if cache is not None and len(cache.layers) != len(self.blocks):
             raise ValueError(f"Cache has {len(cache.layers)} layers, expected {len(self.blocks)}.")
 
-        # Always isolate both n-grams and fast-weight/conv states across BOS boundaries
         bos_mask = input_ids == _BOS_ID
         eff_reset = (
             bos_mask
@@ -264,9 +198,8 @@ class MnemosMixerLM(nn.Module):
             cache=cache.ngram if cache is not None else None,
         )
 
-        dev_type = input_ids.device.type
-        if dev_type in {"cuda", "tpu"} and torch.is_autocast_enabled(dev_type):
-            x = x.to(dtype=torch.get_autocast_dtype(dev_type))
+        if torch.is_autocast_enabled("cuda"):
+            x = x.to(dtype=torch.get_autocast_dtype("cuda"))
 
         use_ckpt = (
             self.training and self.config.grad_checkpointing and cache is None and not return_cache
@@ -276,14 +209,11 @@ class MnemosMixerLM(nn.Module):
         if (
             cache is None
             and not return_cache
-            and dev_type == "cuda"
-            and x.dtype in (torch.bfloat16, torch.float16)
             and self.config.scalar_gates
             and scan_mode in ("auto", "chunkwise")
-            and not torch.compiler.is_dynamo_compiling()
-            and is_fla_available()
+            and x.dtype != torch.float64
         ):
-            fla_varlen = prepare_fla_varlen(eff_reset)
+            fla_varlen = prepare_fla_varlen(eff_reset, chunk_size=self.config.chunk_size)
 
         next_layers: list[MixerLayerState] = []
 
@@ -296,18 +226,49 @@ class MnemosMixerLM(nn.Module):
                 def _run_block(
                     hidden: Tensor,
                     r_mask: Tensor | None,
+                    cu_seqlens: Tensor | None,
+                    chunk_indices: Tensor | None,
+                    start_idx: Tensor | None,
+                    row_end: Tensor | None,
                     blk: FastWeightBlock = block,
                 ) -> Tensor:
+                    meta = (
+                        FlaVarlenMeta(
+                            cu_seqlens=cu_seqlens,
+                            cu_seqlens_cpu=None,
+                            chunk_indices=chunk_indices,
+                            start_idx=start_idx,
+                            row_end=row_end,
+                        )
+                        if (
+                            cu_seqlens is not None
+                            and start_idx is not None
+                            and row_end is not None
+                        )
+                        else None
+                    )
                     y_blk, _ = blk(
                         hidden,
                         reset_mask=r_mask,
                         scan_mode=scan_mode,
-                        fla_varlen=fla_varlen,
+                        fla_varlen=meta,
                         need_state=False,
                     )
                     return y_blk
 
-                x = cast("Tensor", grad_checkpoint(_run_block, x, eff_reset, use_reentrant=False))
+                x = cast(
+                    "Tensor",
+                    grad_checkpoint(
+                        _run_block,
+                        x,
+                        eff_reset,
+                        fla_varlen.cu_seqlens if fla_varlen is not None else None,
+                        fla_varlen.chunk_indices if fla_varlen is not None else None,
+                        fla_varlen.start_idx if fla_varlen is not None else None,
+                        fla_varlen.row_end if fla_varlen is not None else None,
+                        use_reentrant=False,
+                    ),
+                )
             else:
                 x, next_st = block(
                     x,
@@ -439,38 +400,6 @@ class MnemosMixerLM(nn.Module):
         if z_loss_weight < 0.0:
             raise ValueError(f"z_loss_weight must be non-negative, got {z_loss_weight}.")
 
-        if (
-            source_tags is None
-            and input_ids.device.type == "cuda"
-            and not torch.compiler.is_dynamo_compiling()
-        ):
-            hidden, _, _ = self._encode_hidden(
-                input_ids,
-                reset_mask=reset_mask,
-                source_tags=None,
-                mode=mode,
-                scan_mode=scan_mode,
-                return_cache=False,
-            )
-            tail_fn = _get_compiled_loss_tail(
-                ignore_bos_targets,
-                float(z_loss_weight),
-                float(self.config.rms_norm_eps),
-            )
-            total_loss, ce_loss, z_loss, bpb, active_tokens = tail_fn(
-                hidden,
-                self.final_norm.weight,
-                self.lm_head.weight,
-                targets,
-            )
-            return MixerLossOutput(
-                total_loss=total_loss,
-                ce_loss=ce_loss,
-                z_loss=z_loss,
-                bpb=bpb,
-                active_tokens=active_tokens,
-            )
-
         logits = self.forward(
             input_ids,
             reset_mask=reset_mask,
@@ -479,35 +408,21 @@ class MnemosMixerLM(nn.Module):
             scan_mode=scan_mode,
             return_cache=False,
         )
-        logits_acc = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
-
         tgt = targets.to(torch.long)
-        safe_tgt = torch.where(tgt.eq(_PAD_ID), 0, tgt)
-        log_z = torch.logsumexp(logits_acc, dim=-1)  # (B, T)
-        tgt_logits = logits_acc.gather(dim=-1, index=safe_tgt.unsqueeze(-1)).squeeze(-1)
-        raw_ce = log_z - tgt_logits
-
         weights, active_tokens = self._resolve_loss_weights(
             tgt,
-            logits_acc,
+            logits,
             source_tags=source_tags,
             mode=mode,
             ignore_bos_targets=ignore_bos_targets,
         )
-        active = weights > 0.0
-        ce_per_tok = torch.where(active, raw_ce, 0.0)
-        z_per_tok = torch.where(active, log_z.square(), 0.0)
-
-        denom = weights.sum().clamp_min(1.0)
-        ce_loss = (ce_per_tok * weights).sum() / denom
-        z_loss = (z_per_tok * weights).sum() / denom
-
+        wt_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+        ce_loss, z_loss, _ = fused_ce_z_loss(logits, tgt, weights.to(wt_dtype))
         total_loss = ce_loss + z_loss_weight * z_loss if z_loss_weight > 0.0 else ce_loss
-        bpb = ce_loss / LN2
         return MixerLossOutput(
             total_loss=total_loss,
             ce_loss=ce_loss,
             z_loss=z_loss,
-            bpb=bpb,
+            bpb=ce_loss / LN2,
             active_tokens=active_tokens,
         )

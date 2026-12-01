@@ -4,6 +4,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mnemos.ops.attention import scaled_dot_product_attention
     from mnemos.ops.delta_rule import (
         DeltaRuleMode,
         delta_rule,
@@ -30,6 +31,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "delta_rule_step": ("mnemos.ops.delta_rule", "delta_rule_step"),
     "qk_norm": ("mnemos.ops.norms", "qk_norm"),
     "rms_norm": ("mnemos.ops.norms", "rms_norm"),
+    "scaled_dot_product_attention": ("mnemos.ops.attention", "scaled_dot_product_attention"),
 }
 
 __all__ = [
@@ -47,6 +49,7 @@ __all__ = [
     "delta_rule_step",
     "qk_norm",
     "rms_norm",
+    "scaled_dot_product_attention",
 ]
 
 
@@ -62,3 +65,9 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(__all__)
+
+
+# Eagerly bind callable `delta_rule` over the identically named submodule attribute
+# so submodule imports (e.g. `from mnemos.ops.delta_rule import ...`) never shadow it.
+from mnemos.ops.delta_rule import delta_rule  # noqa: E402, RUF100
+

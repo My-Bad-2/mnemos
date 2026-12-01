@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Yash Verma" }]
-keywords = ["deep-learning", "pytorch", "torchtpu", "delta-rule", "byte-level-lm"]
+keywords = ["deep-learning", "pytorch", "cuda", "triton", "delta-rule", "byte-level-lm"]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Science/Research",
@@ -29,19 +29,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Cloud NVIDIA GPU VMs
 cuda = [
     "torch>=2.15.0",
+    "triton>=3.0.0",
     "fla-core[cuda]>=0.5.0",
-]
-
-tpu = [
-    "torch>=2.15.0",
-    "torch-tpu>=0.2.0",
-]
-
-cpu = [
-    "torch>=2.15.0",
 ]
 
 data = [
@@ -78,31 +69,11 @@ mnemos-eval = "mnemos.cli.eval:main"          # Canonical held-out BPB evaluator
 mnemos-monitor = "mnemos.cli.monitor:main"    # Standalone live Matplotlib watcher for metrics.jsonl
 mnemos-download = "mnemos.cli.download:main"  # Dataset downloader (HF, Kaggle, direct URL)
 mnemos-generate = "mnemos.cli.generate:main"  # Autoregressive byte-level UTF-8 text generation
-mnemos-train-p2 = "mnemos.cli.train_p2:main"  # Train Phase 2 fast-weight mixer (25.4M)
+mnemos-train-p2 = "mnemos.cli.train_p2:main"  # Train Phase 2 fast-weight mixer (23.1M)
 mnemos-eval-p2 = "mnemos.cli.eval_p2:main"    # Canonical Phase 2 gate evaluator
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mnemos"]
-
-[tool.uv]
-conflicts = [
-    [
-        { extra = "cuda" },
-        { extra = "tpu" },
-        { extra = "cpu" },
-    ],
-]
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
-
-[tool.uv.sources]
-torch = [
-    { index = "pytorch-cpu", extra = "tpu" },
-    { index = "pytorch-cpu", extra = "cpu" },
-]
 
 [tool.ruff]
 target-version = "py312"
@@ -137,7 +108,7 @@ ignore = [
 "tests/**/*.py" = ["S101", "B011", "PT011"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["mnemos"]
+known-first-party = ["mnemos", "ref_ops"]
 combine-as-imports = true
 
 [tool.ruff.format]
@@ -152,7 +123,7 @@ venvPath = "."
 venv = ".venv"
 include = ["src", "tests"]
 exclude = ["checkpoints", "golden", "data", "runs", ".venv"]
-extraPaths = ["src", "/usr/lib/python3.14/site-packages"]
+extraPaths = ["src", "tests", "/usr/lib/python3.14/site-packages"]
 reportMissingTypeStubs = false
 reportUnknownMemberType = false
 reportUnknownVariableType = false
@@ -160,7 +131,7 @@ reportUnknownVariableType = false
 [tool.pytest.ini_options]
 minversion = "8.3"
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "tests"]
 addopts = [
     "-ra",
     "--strict-markers",
@@ -174,7 +145,6 @@ markers = [
     "bpb: Phase 1+ bits-per-byte evaluation, shard pipeline, and learner gate tests",
     "viz: Live Matplotlib telemetry monitor tests (runs headless via Agg)",
     "gpu: Requires an NVIDIA CUDA GPU",
-    "tpu: Requires a Google Cloud / Kaggle TPU via TorchTPU",
 ]
 filterwarnings = [
     "error::UserWarning:mnemos.*",

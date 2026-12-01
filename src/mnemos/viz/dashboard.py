@@ -195,7 +195,7 @@ class LiveTrainingMonitor:
 
     Features:
       - Pre-allocated Line2D artists updated via `set_data()` (zero `cla()` / axis rebuild).
-      - Throttled redraws (`update_every_steps` + `min_refresh_sec`) so GPU/TPU loops never stall.
+      - Throttled redraws (`update_every_steps` + `min_refresh_sec`) so GPU loops never stall.
       - Extrema-preserving min-max decimation caps memory and polyline complexity at `config.max_points`.
       - Non-finite (`NaN`/`Inf`) spikes never poison EMAs or break axis scaling.
       - Interactive pause/resume live-tail, raw/EMA toggle, log/linear Y-scale, hover readout,
@@ -253,6 +253,8 @@ class LiveTrainingMonitor:
         self._ema_gnorm: float | None = None
         self._ema_bps: float | None = None
         self._ema_ms: float | None = None
+        self._rate_samples: int = 0
+        self._first_rate_step: int | None = None
         self._last_step = 0
         self._last_bytes = 0
         self._last_val_bpb: float | None = None
@@ -762,8 +764,27 @@ class LiveTrainingMonitor:
             self._ema_bpb = _ema_update(self._ema_bpb, raw_bpb, alpha)
             self._ema_ce = _ema_update(self._ema_ce, ce, alpha)
             self._ema_gnorm = _ema_update(self._ema_gnorm, gnorm, alpha)
-            self._ema_bps = _ema_update(self._ema_bps, bps_kb, alpha)
-            self._ema_ms = _ema_update(self._ema_ms, step_ms, alpha)
+
+            # Drop step-1 compile warmup from throughput/latency EMAs once steady steps arrive.
+            rate_alpha = max(alpha, 0.25)
+            is_steady_reseed = (
+                self._rate_samples == 1
+                and self._first_rate_step == 1
+                and metric.step > 1
+                and math.isfinite(bps_kb)
+                and bps_kb > 0.0
+                and math.isfinite(step_ms)
+            )
+            if is_steady_reseed:
+                self._ema_bps = bps_kb
+                self._ema_ms = step_ms
+            else:
+                self._ema_bps = _ema_update(self._ema_bps, bps_kb, rate_alpha)
+                self._ema_ms = _ema_update(self._ema_ms, step_ms, rate_alpha)
+            if self._first_rate_step is None:
+                self._first_rate_step = metric.step
+            if math.isfinite(bps_kb) and bps_kb > 0.0:
+                self._rate_samples += 1
 
             self._t_steps.append(float(metric.step))
             self._t_bpb_raw.append(_finite_or_nan(raw_bpb))

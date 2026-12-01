@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mnemos.device import get_device
-from mnemos.infer.generate import (
+from mnemos.infer import (
     ByteGenerator,
     GenerationConfig,
     GenerationSession,
@@ -89,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop sequence (UTF-8 string; repeatable).",
     )
     parser.add_argument("--seed", type=int, default=None, help="RNG seed for deterministic sampling.")
-    parser.add_argument("--device", default="auto", help="Device: auto, cuda, tpu, cpu.")
+    parser.add_argument("--device", default="auto", help="CUDA device: auto, cuda, cuda:N.")
     parser.add_argument(
         "--dtype",
         choices=["auto", "bf16", "fp16", "fp32"],

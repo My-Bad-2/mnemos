@@ -16,18 +16,21 @@ Copyright [2026] [Yash Verma]
 from __future__ import annotations
 
 import contextlib
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from torch import Tensor
-from torch.utils.data import IterableDataset, get_worker_info
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from mnemos.config import VOCAB_SIZE, DataBucket, LicenseClass, SpecialByte
 from mnemos.data.sharding import RawDocument, normalize_utf8_text
+from mnemos.runtime import can_pin_host_bytes, recommend_dataloader_workers
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator, Mapping, Sequence
@@ -407,8 +410,8 @@ class ParquetByteIterableDataset(IterableDataset[Tensor | tuple[Tensor, Tensor]]
         for unit in units:
             rg_map.setdefault(unit.path, []).append(unit.row_group)
 
-        buf: list[int] = []
-        rbuf: list[bool] = []
+        buf: array[int] = array("H")
+        rbuf = bytearray()
         pos = 0
         compact_threshold = max(4096, self.seq_len * 4)
 
@@ -425,42 +428,71 @@ class ParquetByteIterableDataset(IterableDataset[Tensor | tuple[Tensor, Tensor]]
                 raw_bytes = normalize_utf8_text(text_str)
                 if not raw_bytes:
                     continue
-                buf.extend(raw_bytes)
+                buf.frombytes(np.frombuffer(raw_bytes, dtype=np.uint8).astype(np.uint16).tobytes())
                 if self.return_reset_mask:
-                    rbuf.append(True)
+                    rbuf.append(1)
                     if len(raw_bytes) > 1:
-                        rbuf.extend([False] * (len(raw_bytes) - 1))
+                        rbuf.extend(b"\x00" * (len(raw_bytes) - 1))
 
                 if self.eos_byte is not None:
                     buf.append(self.eos_byte)
                     if self.return_reset_mask:
-                        rbuf.append(False)
+                        rbuf.append(0)
 
                 while (len(buf) - pos) >= self.seq_len:
                     end = pos + self.seq_len
-                    seq_t = torch.tensor(buf[pos:end], dtype=torch.long)
+                    seq_arr = np.frombuffer(memoryview(buf)[pos:end], dtype=np.uint16).astype(np.int64)
+                    seq_t = torch.from_numpy(seq_arr)
                     if self.return_reset_mask:
-                        mask_t = torch.tensor(rbuf[pos:end], dtype=torch.bool)
+                        mask_t = torch.frombuffer(bytearray(rbuf[pos:end]), dtype=torch.bool)
                         yield seq_t, mask_t
                     else:
                         yield seq_t
                     pos = end
 
                 if pos >= compact_threshold:
-                    buf = buf[pos:]
+                    del buf[:pos]
                     if self.return_reset_mask:
-                        rbuf = rbuf[pos:]
+                        del rbuf[:pos]
                     pos = 0
 
             rem = len(buf) - pos
             if not self.drop_last and rem > 0:
                 pad_len = self.seq_len - rem
-                tail_bytes = buf[pos:] + [int(SpecialByte.PAD)] * pad_len
-                seq_t = torch.tensor(tail_bytes, dtype=torch.long)
+                tail = array("H", buf[pos:])
+                tail.extend([int(SpecialByte.PAD)] * pad_len)
+                seq_t = torch.from_numpy(np.frombuffer(tail, dtype=np.uint16).astype(np.int64))
                 if self.return_reset_mask:
-                    tail_mask = rbuf[pos:] + [False] * pad_len
-                    yield seq_t, torch.tensor(tail_mask, dtype=torch.bool)
+                    tail_mask = bytearray(rbuf[pos:])
+                    tail_mask.extend(b"\x00" * pad_len)
+                    yield seq_t, torch.frombuffer(tail_mask, dtype=torch.bool)
                 else:
                     yield seq_t
         finally:
             gen.close()
+
+
+def build_parquet_dataloader(
+    dataset: ParquetByteIterableDataset,
+    *,
+    batch_size: int | None = None,
+    num_workers: int | None = None,
+    pin_memory: bool | None = None,
+    prefetch_factor: int = 2,
+) -> DataLoader[Any]:
+    """Build a container-quota-aware `DataLoader` over `ParquetByteIterableDataset`."""
+    resolved_workers = recommend_dataloader_workers(num_workers)
+    est_bytes = (batch_size or 64) * dataset.seq_len * 8
+    resolved_pin = (
+        (torch.cuda.is_available() and can_pin_host_bytes(est_bytes))
+        if pin_memory is None
+        else pin_memory
+    )
+    kwargs: dict[str, Any] = {
+        "batch_size": batch_size,
+        "num_workers": resolved_workers,
+        "pin_memory": resolved_pin,
+    }
+    if resolved_workers > 0:
+        kwargs["prefetch_factor"] = max(1, prefetch_factor)
+    return DataLoader(dataset, **kwargs)

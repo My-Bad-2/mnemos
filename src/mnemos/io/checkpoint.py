@@ -64,12 +64,8 @@ def atomic_swap_dir(tmp_dir: Path, target: Path) -> None:
 
 
 def load_safetensors_to_device(path: str | Path, device: str | torch.device) -> dict[str, Tensor]:
-    """Load safetensors weights onto CPU/CUDA directly, or stage through CPU for TorchTPU."""
-    dev = torch.device(device)
-    if dev.type == "tpu":
-        weights = load_file(str(path), device="cpu")
-        return {k: v.to(dev) for k, v in weights.items()}
-    return load_file(str(path), device=str(dev))
+    """Load safetensors weights directly onto the target CUDA device."""
+    return load_file(str(path), device=str(torch.device(device)))
 
 
 def _encode_json_value(value: Any) -> Any:
@@ -111,7 +107,6 @@ def serialize_rng_state(snap: RNGState) -> dict[str, Any]:
         "numpy_bitgen_state": _encode_json_value(snap.numpy_bitgen_state),
         "torch_cpu_hex": _tensor_to_hex(snap.torch_cpu_state),
         "torch_cuda_hex": [_tensor_to_hex(t) for t in snap.torch_cuda_states],
-        "torch_tpu_hex": [_tensor_to_hex(t) for t in snap.torch_tpu_states],
     }
 
 
@@ -122,7 +117,6 @@ def deserialize_rng_state(payload: dict[str, Any]) -> RNGState:
         numpy_bitgen_state=_decode_json_value(payload.get("numpy_bitgen_state")),
         torch_cpu_state=_hex_to_tensor(str(payload["torch_cpu_hex"])),
         torch_cuda_states=tuple(_hex_to_tensor(h) for h in payload.get("torch_cuda_hex", ())),
-        torch_tpu_states=tuple(_hex_to_tensor(h) for h in payload.get("torch_tpu_hex", ())),
     )
 
 
@@ -222,7 +216,7 @@ def load_checkpoint(
     expected_config: EngineConfig | None = None,
     optimizer: MnemosOptim | None = None,
     np_rng: np.random.Generator | None = None,
-    device: str | torch.device = "cpu",
+    device: str | torch.device = "cuda",
     strict: bool = True,
     restore_rng: bool = True,
 ) -> CheckpointBundle:
@@ -249,15 +243,13 @@ def load_checkpoint(
             msg = f"Optimizer requested, but '{optim_path}' does not exist."
             raise FileNotFoundError(msg)
 
-        map_loc = "cpu" if dev.type == "tpu" else str(dev)
+        map_loc = str(dev)
         try:
             opt_state: dict[str, Any] = torch.load(
                 optim_path, map_location=map_loc, weights_only=True
             )
         except RuntimeError:
             opt_state = torch.load(optim_path, map_location=map_loc, weights_only=False)
-        if dev.type == "tpu":
-            opt_state = _move_state_tensors(opt_state, dev)
         optimizer.load_state_dict(opt_state)
 
     rng_state: RNGState | None = None
@@ -267,14 +259,12 @@ def load_checkpoint(
         rng_payload = json.loads(rng_json_path.read_text(encoding="utf-8"))
         rng_state = deserialize_rng_state(rng_payload)
     elif rng_pt_path.exists():
-        # Legacy pickle-based rng.pt read-only fallback
         raw_rng: dict[str, Any] = torch.load(rng_pt_path, map_location="cpu", weights_only=False)
         rng_state = RNGState(
             python_state=raw_rng["python_state"],
             numpy_bitgen_state=raw_rng["numpy_bitgen_state"],
             torch_cpu_state=raw_rng["torch_cpu_state"],
             torch_cuda_states=tuple(raw_rng.get("torch_cuda_states", ())),
-            torch_tpu_states=tuple(raw_rng.get("torch_tpu_states", ())),
         )
 
     if rng_state is not None and restore_rng:

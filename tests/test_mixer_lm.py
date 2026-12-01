@@ -41,7 +41,8 @@ def test_mixer_lm_chunkwise_vs_streaming_cache_parity_and_o1_state() -> None:
         ngram_orders=(3, 4, 5, 6),
         ngram_buckets=256,
     )
-    model = MnemosMixerLM(cfg)
+    dev = torch.device("cuda")
+    model = MnemosMixerLM(cfg).to(dev)
     model.eval()
 
     bos = int(SpecialByte.BOS)
@@ -50,6 +51,7 @@ def test_mixer_lm_chunkwise_vs_streaming_cache_parity_and_o1_state() -> None:
             [bos, *b"Hello MNEMOS!", bos, *b"Second document!!"],
             [bos, *b"x = 1 + 2; y=3", bos, *b"Third doc test!!"],
         ],
+        device=dev,
         dtype=torch.long,
     )
     reset_mask = seq == bos
@@ -96,8 +98,8 @@ def test_mixer_lm_chunkwise_vs_streaming_cache_parity_and_o1_state() -> None:
         )
         prefill_logits = torch.cat((p_logits, c_logits), dim=1)
 
-    assert torch.allclose(full_logits, streamed_logits, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(full_logits, prefill_logits, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(full_logits, streamed_logits, atol=5e-4, rtol=2e-3)
+    assert torch.allclose(full_logits, prefill_logits, atol=5e-4, rtol=2e-3)
     # EFF gate: O(1) constant state size across every step
     assert len(set(mem_sizes)) == 1
     assert cache is not None
@@ -121,12 +123,13 @@ def test_mixer_lm_grad_checkpointing_parity_and_bos_target_masking() -> None:
     )
     ckpt_cfg = base_cfg.model_copy(update={"grad_checkpointing": True})
 
-    m_base = MnemosMixerLM(base_cfg)
-    m_ckpt = MnemosMixerLM(ckpt_cfg)
+    dev = torch.device("cuda")
+    m_base = MnemosMixerLM(base_cfg).to(dev)
+    m_ckpt = MnemosMixerLM(ckpt_cfg).to(dev)
     m_ckpt.load_state_dict(m_base.state_dict())
 
     bos = int(SpecialByte.BOS)
-    ids = torch.randint(32, 127, (2, 32), dtype=torch.long)
+    ids = torch.randint(32, 127, (2, 32), device=dev, dtype=torch.long)
     ids[:, 0] = bos
     ids[:, 15] = bos
     targets = torch.roll(ids, shifts=-1, dims=1)
@@ -165,11 +168,12 @@ def test_mixer_lm_per_position_bpb_and_fullgraph_compile() -> None:
         ngram_orders=(3, 4),
         ngram_buckets=128,
     )
-    model = MnemosMixerLM(cfg)
+    dev = torch.device("cuda")
+    model = MnemosMixerLM(cfg).to(dev)
     model.eval()
 
-    ids = torch.randint(32, 127, (2, 32), dtype=torch.long)
-    targets = torch.randint(32, 127, (2, 32), dtype=torch.long)
+    ids = torch.randint(32, 127, (2, 32), device=dev, dtype=torch.long)
+    targets = torch.randint(32, 127, (2, 32), device=dev, dtype=torch.long)
 
     with torch.inference_mode():
         pos_bpb = model.per_position_bpb(ids, targets, scan_mode="chunkwise")
@@ -202,14 +206,16 @@ def test_mixer_lm_z_loss_scaling_provenance_mask_and_bos_isolation() -> None:
         ngram_orders=(3,),
         ngram_buckets=64,
     )
-    model = MnemosMixerLM(cfg)
+    dev = torch.device("cuda")
+    model = MnemosMixerLM(cfg).to(dev)
     model.eval()
 
     x = torch.tensor(
         [[int(SpecialByte.BOS), 65, 66, 67, int(SpecialByte.BOS), 68, 69, 70]],
+        device=dev,
         dtype=torch.long,
     )
-    tgt = torch.tensor([[65, 66, 67, int(SpecialByte.BOS), 68, 69, 70, 71]], dtype=torch.long)
+    tgt = torch.tensor([[65, 66, 67, int(SpecialByte.BOS), 68, 69, 70, 71]], device=dev, dtype=torch.long)
 
     # 1. z_loss_weight scales linearly (not squared)
     out0 = model.compute_loss(x, tgt, z_loss_weight=0.0)

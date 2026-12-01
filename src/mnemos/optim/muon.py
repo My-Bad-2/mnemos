@@ -107,17 +107,13 @@ class MnemosOptim:
         if self.split.adam_no_decay_params:
             adam_groups.append({"params": self.split.adam_no_decay_params, "weight_decay": 0.0})
 
-        use_fused = bool(
-            adam_groups
-            and all(p.is_cuda and p.is_floating_point() for g in adam_groups for p in g["params"])
-        )
         self.adamw: AdamW | None = (
             AdamW(
                 adam_groups,
                 lr=cfg.lr,
                 betas=cfg.adam_betas,
                 eps=cfg.adam_eps,
-                fused=use_fused,
+                fused=True,
             )
             if adam_groups
             else None

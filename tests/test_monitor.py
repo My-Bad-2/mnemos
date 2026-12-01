@@ -10,8 +10,8 @@ import pytest
 
 from mnemos.cli.monitor import main as monitor_cli_main
 from mnemos.config import MonitorConfig
-from mnemos.train.logger import MetricRecord, MetricsLogger
-from mnemos.train.monitor import LiveTrainingMonitor, format_bytes, format_duration
+from mnemos.viz.dashboard import LiveTrainingMonitor, format_bytes, format_duration
+from mnemos.viz.logger import MetricRecord, MetricsLogger
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -260,7 +260,7 @@ def test_monitor_qt_sigterm_exits_cleanly_without_traceback(tmp_path: Path) -> N
     import signal
     import time
 
-    from mnemos.train.monitor import has_gui_display
+    from mnemos.viz.dashboard import has_gui_display
 
     log_path = tmp_path / "metrics.jsonl"
     with MetricsLogger(log_path) as logger:
@@ -313,3 +313,46 @@ def test_monitor_qt_sigterm_exits_cleanly_without_traceback(tmp_path: Path) -> N
     assert "SignalInterrupt" not in stderr
     assert "_may_clear_sock" not in stderr
     assert "Traceback" not in stderr
+
+
+@pytest.mark.viz
+def test_monitor_warmup_step1_does_not_poison_steady_eta_ema(tmp_path: Path) -> None:
+    mon = LiveTrainingMonitor(
+        MonitorConfig(enabled=False, save_png=True),
+        total_bytes=5_850_000_000,
+        output_png=tmp_path / "eta.png",
+    )
+    mon.record(
+        MetricRecord(
+            event="train",
+            step=1,
+            bytes_seen=65_536,
+            wall_time_s=2.7,
+            train_bpb=8.1,
+            ce_loss=5.6,
+            z_loss=30.0,
+            lr=1e-6,
+            grad_norm=4.0,
+            bytes_per_sec=24_000.0,
+            step_ms=2730.0,
+        )
+    )
+    mon.record(
+        MetricRecord(
+            event="train",
+            step=20,
+            bytes_seen=1_310_720,
+            wall_time_s=26.6,
+            train_bpb=7.2,
+            ce_loss=5.0,
+            z_loss=31.0,
+            lr=3e-5,
+            grad_norm=5.7,
+            bytes_per_sec=52_500.0,
+            step_ms=1248.0,
+        )
+    )
+    assert mon._ema_bps == pytest.approx(52.5, abs=0.1)
+    assert mon._ema_ms == pytest.approx(1248.0, abs=0.5)
+    assert "52.5 kB/s" in mon._build_header_text()
+    mon.close(save_png=False)

@@ -40,12 +40,13 @@ def _run_mini_engine_steps(seed: int) -> tuple[list[float], dict[str, torch.Tens
             h = o.transpose(1, 2).reshape(b, t, cfg.d_model)
             return self.head(h)
 
-    model = MiniPhase0Model()
-    loss_fn = ByteLoss(z_loss_weight=cfg.z_loss_weight)
+    dev = torch.device("cuda")
+    model = MiniPhase0Model().to(dev)
+    loss_fn = ByteLoss(z_loss_weight=cfg.z_loss_weight).to(dev)
     opt = build_optimizer(model, cfg.optim)
 
-    ids = torch.randint(0, 256, (2, 16), dtype=torch.long)
-    targets = torch.randint(0, 256, (2, 16), dtype=torch.long)
+    ids = torch.randint(0, 256, (2, 16), device=dev, dtype=torch.long)
+    targets = torch.randint(0, 256, (2, 16), device=dev, dtype=torch.long)
     tags = torch.full_like(targets, int(SourceTag.DOCUMENT))
 
     losses: list[float] = []
@@ -62,7 +63,7 @@ def _run_mini_engine_steps(seed: int) -> tuple[list[float], dict[str, torch.Tens
 
 
 @pytest.mark.eng
-def test_cpu_determinism_is_bit_identical() -> None:
+def test_cuda_determinism_is_bit_identical() -> None:
     losses_a, state_a = _run_mini_engine_steps(seed=2026)
     losses_b, state_b = _run_mini_engine_steps(seed=2026)
 

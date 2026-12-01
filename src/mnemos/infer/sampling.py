@@ -66,15 +66,13 @@ class GenerationConfig:
 
 
 def resolve_dtype(dtype_name: str, spec: DeviceSpec) -> torch.dtype:
-    """Resolve user CLI dtype (`auto|bf16|fp16|fp32`) safely against hardware support."""
+    """Resolve user CLI dtype (`auto|bf16|fp16|fp32`) safely against CUDA hardware support."""
     key = dtype_name.strip().lower()
     if key == "auto":
         return spec.amp_dtype
     if key in {"bf16", "bfloat16"}:
         return torch.bfloat16
     if key in {"fp16", "float16"}:
-        if spec.backend == "cpu":
-            raise ValueError("float16 is not supported for CPU inference; use fp32 or bf16.")
         return torch.float16
     if key in {"fp32", "float32"}:
         return torch.float32

@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 from mnemos.config import SpecialByte
+from mnemos.runtime import can_pin_host_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -104,6 +105,8 @@ class PackedSequenceLoader:
         drop_last: bool = False,
         prefetch_batches: int = 2,
         device: torch.device | str = "cpu",
+        rank: int = 0,
+        world_size: int = 1,
     ) -> None:
         if batch_size < 1:
             msg = f"batch_size must be >= 1, got {batch_size}."
@@ -114,6 +117,8 @@ class PackedSequenceLoader:
         if prefetch_batches < 0:
             msg = f"prefetch_batches must be >= 0, got {prefetch_batches}."
             raise ValueError(msg)
+        if world_size < 1 or not (0 <= rank < world_size):
+            raise ValueError(f"Invalid rank/world_size: {rank}/{world_size}.")
         if corpus.total_docs < 1:
             msg = f"Corpus '{corpus.split}' contains 0 documents."
             raise ValueError(msg)
@@ -140,7 +145,8 @@ class PackedSequenceLoader:
         self.drop_last = drop_last
         self.prefetch_batches = prefetch_batches
         self.device = torch.device(device)
-        self._pin_memory = self.device.type == "cuda"
+        self.rank = rank
+        self.world_size = world_size
 
         self._doc_offsets: np.ndarray = doc_offsets
         self._packed_offsets: np.ndarray = packed_offsets
@@ -148,8 +154,19 @@ class PackedSequenceLoader:
         self._num_starts: int = num_starts
 
         # Worker-side mutable cursor & RNG (advanced by producer)
-        self._rng: np.random.Generator = np.random.default_rng(seed)
-        self._cursor_pos: int = 0
+        self._rng: np.random.Generator = (
+            np.random.default_rng(np.random.SeedSequence([seed, rank]))
+            if world_size > 1
+            else np.random.default_rng(seed)
+        )
+        if world_size > 1 and not shuffle:
+            self._cursor_pos: int = (
+                (rank * batch_size * seq_len) % num_starts
+                if self.loop
+                else rank * batch_size * seq_len
+            )
+        else:
+            self._cursor_pos = 0
         self._prod_step: int = 0
         self._prod_tokens: int = 0
         self._prod_bytes: int = 0
@@ -159,19 +176,27 @@ class PackedSequenceLoader:
             step=0,
             tokens_seen=0,
             bytes_seen=0,
-            cursor_pos=0,
+            cursor_pos=self._cursor_pos,
             rng_state=_clone_rng_state(self._rng.bit_generator.state),
         )
 
         # Pre-allocated host ring buffers (pinned int16 on CUDA avoids per-step cudaHostAlloc)
         ring_size = (prefetch_batches + 2) if prefetch_batches > 0 else 2
         self._ring_size = ring_size
-        self._host_slots: tuple[Tensor, ...] = tuple(
-            torch.empty((batch_size, span), dtype=torch.int16).pin_memory()
-            if self._pin_memory
-            else torch.empty((batch_size, span), dtype=torch.int16)
-            for _ in range(ring_size)
-        )
+        total_pin_bytes = ring_size * batch_size * span * 2
+        want_pin = self.device.type == "cuda" and can_pin_host_bytes(total_pin_bytes)
+        slots: list[Tensor] = []
+        pin_ok = want_pin
+        for _ in range(ring_size):
+            t = torch.empty((batch_size, span), dtype=torch.int16)
+            if pin_ok:
+                try:
+                    t = t.pin_memory()
+                except RuntimeError:
+                    pin_ok = False
+            slots.append(t)
+        self._pin_memory = pin_ok
+        self._host_slots: tuple[Tensor, ...] = tuple(slots)
         self._host_np_slots: tuple[np.ndarray, ...] = tuple(t.numpy() for t in self._host_slots)
         self._ring_events: tuple[Any, ...] = tuple(
             torch.cuda.Event() if self._pin_memory else None for _ in range(ring_size)
@@ -254,7 +279,9 @@ class PackedSequenceLoader:
         if self.loop:
             offsets = np.arange(self.batch_size, dtype=np.int64) * stride
             starts = (self._cursor_pos + offsets) % self._num_starts
-            self._cursor_pos = int((self._cursor_pos + self.batch_size * stride) % self._num_starts)
+            self._cursor_pos = int(
+                (self._cursor_pos + self.batch_size * stride * self.world_size) % self._num_starts
+            )
             return starts
 
         if self._cursor_pos >= self._num_starts:
@@ -266,7 +293,7 @@ class PackedSequenceLoader:
             return None
 
         starts = self._cursor_pos + np.arange(count, dtype=np.int64) * stride
-        self._cursor_pos += count * stride
+        self._cursor_pos += count * stride * self.world_size
         return starts
 
     def _fill_slot(self, slot_idx: int) -> _PrefetchItem | None:

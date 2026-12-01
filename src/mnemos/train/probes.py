@@ -29,8 +29,8 @@ import torch.nn.functional as F
 from mnemos.config import SpecialByte
 from mnemos.data.sequence_loader import PackedSequenceLoader
 from mnemos.device import autocast_ctx, probe_device
-from mnemos.infer.generate import ByteGenerator, GenerationConfig, MixerLMAdapter
-from mnemos.models.ngram import LN2
+from mnemos.infer import ByteGenerator, GenerationConfig, MixerLMAdapter
+from mnemos.models.bigram import LN2
 from mnemos.train.eval import EvalResult
 
 if TYPE_CHECKING:
@@ -158,7 +158,7 @@ def evaluate_mixer_bpb(
     *,
     seq_len: int = 1024,
     batch_size: int = 32,
-    device: torch.device | str = "cpu",
+    device: torch.device | str = "cuda",
     max_bytes: int | None = None,
     use_autocast: bool = False,
 ) -> EvalResult:
@@ -171,7 +171,7 @@ def evaluate_mixer_bpb(
     was_training = model.training
     model.eval()
 
-    acc_dtype = torch.float32 if dev.type == "tpu" else torch.float64
+    acc_dtype = torch.float64
     total_nats_t = torch.zeros((), device=dev, dtype=acc_dtype)
     total_bytes = 0
     t0 = time.perf_counter()
@@ -183,7 +183,7 @@ def evaluate_mixer_bpb(
         shuffle=False,
         loop=False,
         drop_last=False,
-        prefetch_batches=(2 if dev.type == "cuda" else 0),
+        prefetch_batches=2,
         device=dev,
     ) as loader:
         try:
@@ -200,12 +200,11 @@ def evaluate_mixer_bpb(
                         return_cache=False,
                     )
                 logits_f32 = logits.float() if logits.dtype != torch.float32 else logits
-                valid = batch.targets < _BOS_ID
-
                 if max_bytes is not None and (total_bytes + batch.num_bytes) > max_bytes:
                     keep = max_bytes - total_bytes
                     if keep <= 0:
                         break
+                    valid = batch.targets < _BOS_ID
                     flat_ce = F.cross_entropy(
                         logits_f32[valid][:keep],
                         batch.targets[valid][:keep],
@@ -215,9 +214,11 @@ def evaluate_mixer_bpb(
                     total_bytes += keep
                     break
 
+                masked_targets = torch.where(batch.targets < _BOS_ID, batch.targets, -100)
                 flat_ce = F.cross_entropy(
-                    logits_f32[valid],
-                    batch.targets[valid],
+                    logits_f32.reshape(-1, logits_f32.shape[-1]),
+                    masked_targets.reshape(-1),
+                    ignore_index=-100,
                     reduction="sum",
                 )
                 total_nats_t = total_nats_t + flat_ce.to(acc_dtype)
@@ -256,7 +257,7 @@ def evaluate_memory_utilization(
     late_range: tuple[int, int] | None = None,
     batch_size: int = 32,
     max_sequences: int | None = None,
-    device: torch.device | str = "cpu",
+    device: torch.device | str = "cuda",
     use_autocast: bool = False,
 ) -> MemoryUtilizationReport:
     """Compare BPB on late positions (`seq_len//2..seq_len`) vs. early prefix per Plan §7.8."""
@@ -275,7 +276,7 @@ def evaluate_memory_utilization(
     was_training = model.training
     model.eval()
 
-    acc_dtype = torch.float32 if dev.type == "tpu" else torch.float64
+    acc_dtype = torch.float64
     early_bits_t = torch.zeros((), device=dev, dtype=acc_dtype)
     late_bits_t = torch.zeros((), device=dev, dtype=acc_dtype)
     early_cnt_t = torch.zeros((), device=dev, dtype=torch.int64)
@@ -289,7 +290,7 @@ def evaluate_memory_utilization(
         shuffle=False,
         loop=False,
         drop_last=False,
-        prefetch_batches=(2 if dev.type == "cuda" else 0),
+        prefetch_batches=2,
         device=dev,
     ) as loader:
         try:
@@ -355,7 +356,7 @@ def generate_parity_batch(
     seq_len: int,
     *,
     seed: int = 1337,
-    device: torch.device | str = "cpu",
+    device: torch.device | str = "cuda",
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Generate `(input_ids, parity_targets, reset_mask)` for running mod-2 parity tracking.
 
@@ -385,7 +386,7 @@ def evaluate_running_parity(
     len_4x: int = 4096,
     num_sequences: int = 32,
     seed: int = 2026,
-    device: torch.device | str = "cpu",
+    device: torch.device | str = "cuda",
     use_autocast: bool = False,
 ) -> ParityProbeReport:
     """Evaluate running parity accuracy at `1x` and `4x` training length (Plan §7.8 STATE gate)."""
@@ -467,7 +468,7 @@ def evaluate_sample_word_validity(
     temperature: float = 0.7,
     top_k: int = 32,
     seed: int = 1337,
-    device: torch.device | str = "cpu",
+    device: torch.device | str = "cuda",
     dictionary: frozenset[str] | None = None,
 ) -> SampleQualityReport:
     """Generate 200-byte samples with `MixerLMAdapter` and score dictionary word validity."""
@@ -519,7 +520,7 @@ def evaluate_phase2_gate(
     batch_size: int = 32,
     max_bytes: int | None = None,
     max_sequences: int | None = None,
-    device: torch.device | str = "cpu",
+    device: torch.device | str = "cuda",
     use_autocast: bool = False,
     run_parity_probe: bool = False,
     run_sample_probe: bool = False,

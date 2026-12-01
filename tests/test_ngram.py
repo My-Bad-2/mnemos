@@ -9,7 +9,8 @@ import torch
 from mnemos.config import DataBucket, LicenseClass, Phase1ModelConfig
 from mnemos.data.loader import ShardCorpus
 from mnemos.data.sharding import ByteShardBuilder, RawDocument
-from mnemos.models.ngram import ByteBigram, ByteMLP
+from mnemos.models.bigram import ByteBigram
+from mnemos.models.mlp import ByteMLP
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -78,26 +79,26 @@ def test_byte_bigram_multishard_parity_bpb_and_safetensors_roundtrip(tmp_path: P
 @pytest.mark.bpb
 def test_byte_mlp_exact_plan_parameter_count_and_shape_guards() -> None:
     cfg = Phase1ModelConfig()
-    model = ByteMLP(cfg)
+    model = ByteMLP(cfg).cuda()
     assert model.num_parameters == 1_197_824
     assert model.num_parameters == cfg.expected_mlp_params
 
-    context = torch.randint(0, 256, (16, 8), dtype=torch.long)
+    context = torch.randint(0, 256, (16, 8), device="cuda", dtype=torch.long)
     logits = model(context)
     assert logits.shape == (16, 256)
     assert torch.isfinite(logits).all()
 
     with pytest.raises(ValueError, match="Expected context shape"):
-        model(torch.randint(0, 256, (16, 4), dtype=torch.long))
+        model(torch.randint(0, 256, (16, 4), device="cuda", dtype=torch.long))
 
 
 @pytest.mark.eng
 def test_byte_mlp_double_precision_gradcheck() -> None:
     torch.manual_seed(0)
     small_cfg = Phase1ModelConfig(vocab_size=256, context_len=4, embed_dim=8, hidden_dims=(16, 8))
-    model = ByteMLP(small_cfg).double()
-    context = torch.randint(0, 256, (4, 4), dtype=torch.long)
-    target = torch.randint(0, 256, (4,), dtype=torch.long)
+    model = ByteMLP(small_cfg).double().cuda()
+    context = torch.randint(0, 256, (4, 4), device="cuda", dtype=torch.long)
+    target = torch.randint(0, 256, (4,), device="cuda", dtype=torch.long)
 
     # Gradcheck on embedded input + all linear weights/biases through GELU & logsumexp z-loss
     emb_in = model.embed(context).detach().requires_grad_(True)
@@ -119,13 +120,13 @@ def test_byte_mlp_single_batch_overfit_under_0_1_bpb() -> None:
     """Phase 1 Gate #1: Overfit a single 256x9 batch to < 0.1 training BPB within 500 steps."""
     torch.manual_seed(1337)
     cfg = Phase1ModelConfig()
-    model = ByteMLP(cfg)
+    model = ByteMLP(cfg).cuda()
 
     # Build 256 distinct 9-byte windows (unique 8-byte contexts -> 0.0 BPB achievable)
     rng = np.random.default_rng(1337)
     raw = rng.integers(32, 127, size=(256, 9), dtype=np.int64)
-    context = torch.from_numpy(raw[:, :8])
-    target = torch.from_numpy(raw[:, 8])
+    context = torch.from_numpy(raw[:, :8]).cuda()
+    target = torch.from_numpy(raw[:, 8]).cuda()
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, betas=(0.9, 0.95), weight_decay=0.0)
     final_bpb = float("inf")

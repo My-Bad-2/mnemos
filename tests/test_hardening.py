@@ -34,9 +34,10 @@ from mnemos.config import (
 )
 from mnemos.data.loader import ByteWindowLoader, ShardCorpus
 from mnemos.data.sharding import ByteShardBuilder, RawDocument, normalize_utf8_text
-from mnemos.device import compile_step, probe_device
-from mnemos.io.checkpoint import load_checkpoint, load_safetensors_to_device, save_checkpoint
-from mnemos.models.ngram import ByteBigram, ByteMLP
+from mnemos.device import compile_step, get_device, probe_device
+from mnemos.io.checkpoint import load_checkpoint, save_checkpoint
+from mnemos.models.bigram import ByteBigram
+from mnemos.models.mlp import ByteMLP
 from mnemos.nn import ByteEmbedding, Linear, utf8_roles
 from mnemos.ops import (
     ByteLoss,
@@ -50,9 +51,9 @@ from mnemos.ops import (
 from mnemos.optim import build_optimizer
 from mnemos.runtime import ResourceScope, SignalInterrupt, terminate_process
 from mnemos.train.eval import evaluate_phase1_gate
-from mnemos.train.logger import JsonlMetricTailer, MetricRecord, MetricsLogger
 from mnemos.train.loop import train_phase1
-from mnemos.train.monitor import LiveTrainingMonitor, format_bytes, format_duration
+from mnemos.viz.dashboard import LiveTrainingMonitor, format_bytes, format_duration
+from mnemos.viz.logger import JsonlMetricTailer, MetricRecord, MetricsLogger
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -105,22 +106,23 @@ def test_version_and_config_hardening_guards() -> None:
 
 @pytest.mark.eng
 def test_b1_t1_and_per_sample_mode_edge_cases() -> None:
-    emb = ByteEmbedding(d_model=16)
-    norm = RMSNorm(16)
-    loss_fn = ByteLoss(z_loss_weight=1e-4)
+    dev = torch.device("cuda")
+    emb = ByteEmbedding(d_model=16).to(dev)
+    norm = RMSNorm(16).to(dev)
+    loss_fn = ByteLoss(z_loss_weight=1e-4).to(dev)
 
-    ids = torch.tensor([[ord("é")]], dtype=torch.long)  # (B=1, T=1)
-    tags = torch.tensor([[int(SourceTag.IMAGINED)]], dtype=torch.long)
-    modes = torch.tensor([int(ModeFlag.CREATIVE)], dtype=torch.long)
+    ids = torch.tensor([[ord("é")]], device=dev, dtype=torch.long)  # (B=1, T=1)
+    tags = torch.tensor([[int(SourceTag.IMAGINED)]], device=dev, dtype=torch.long)
+    modes = torch.tensor([int(ModeFlag.CREATIVE)], device=dev, dtype=torch.long)
 
     x = norm(emb(ids, source_tags=tags, mode=modes))
     assert x.shape == (1, 1, 16)
     assert torch.isfinite(x).all()
 
-    logits = torch.randn(2, 3, 260, dtype=torch.float32, requires_grad=True)
-    targets = torch.randint(0, 256, (2, 3), dtype=torch.long)
-    tags_2 = torch.full((2, 3), int(SourceTag.IMAGINED), dtype=torch.long)
-    modes_2 = torch.tensor([int(ModeFlag.FACTUAL), int(ModeFlag.CREATIVE)], dtype=torch.long)
+    logits = torch.randn(2, 3, 260, device=dev, dtype=torch.float32, requires_grad=True)
+    targets = torch.randint(0, 256, (2, 3), device=dev, dtype=torch.long)
+    tags_2 = torch.full((2, 3), int(SourceTag.IMAGINED), device=dev, dtype=torch.long)
+    modes_2 = torch.tensor([int(ModeFlag.FACTUAL), int(ModeFlag.CREATIVE)], device=dev, dtype=torch.long)
 
     out = loss_fn(logits, targets, source_tags=tags_2, mode=modes_2)
     out.total.backward()
@@ -132,15 +134,16 @@ def test_b1_t1_and_per_sample_mode_edge_cases() -> None:
 @pytest.mark.eng
 @pytest.mark.parametrize(("seq_len", "chunk_size"), [(1, 8), (5, 8), (13, 8), (33, 16)])
 def test_delta_rule_scalar_erase_and_non_divisible_seq_lens(seq_len: int, chunk_size: int) -> None:
+    dev = torch.device("cuda")
     b, h, d = 2, 3, 8
-    q = F.normalize(torch.randn(b, h, seq_len, d), dim=-1)
-    k = F.normalize(torch.randn(b, h, seq_len, d), dim=-1)
-    v = torch.randn(b, h, seq_len, d)
-    a = torch.empty(b, h, seq_len, d).uniform_(0.1, 0.99)
-    e = torch.empty(b, h, seq_len, 1).uniform_(0.05, 1.95)
-    w = torch.empty(b, h, seq_len, d).uniform_(0.05, 0.95)
-    s0 = torch.randn(b, h, d, d) * 0.1
-    reset = torch.zeros((b, seq_len), dtype=torch.bool)
+    q = F.normalize(torch.randn(b, h, seq_len, d, device=dev), dim=-1)
+    k = F.normalize(torch.randn(b, h, seq_len, d, device=dev), dim=-1)
+    v = torch.randn(b, h, seq_len, d, device=dev)
+    a = torch.empty(b, h, seq_len, d, device=dev).uniform_(0.1, 0.99)
+    e = torch.empty(b, h, seq_len, 1, device=dev).uniform_(0.05, 1.95)
+    w = torch.empty(b, h, seq_len, d, device=dev).uniform_(0.05, 0.95)
+    s0 = torch.randn(b, h, d, d, device=dev) * 0.1
+    reset = torch.zeros((b, seq_len), device=dev, dtype=torch.bool)
     if seq_len >= 4:
         reset[0, 2] = True
 
@@ -154,16 +157,26 @@ def test_delta_rule_scalar_erase_and_non_divisible_seq_lens(seq_len: int, chunk_
 
 @pytest.mark.eng
 def test_delta_rule_validation_guards() -> None:
-    empty_q = torch.empty(1, 2, 0, 4)
+    dev = torch.device("cuda")
+    empty_q = torch.empty(1, 2, 0, 4, device=dev)
     with pytest.raises(ValueError, match="positive"):
         delta_rule(empty_q, empty_q, empty_q, empty_q, empty_q, empty_q)
 
     with pytest.raises(ValueError, match="4-D"):
-        delta_rule(torch.randn(2, 4), torch.randn(2, 4), torch.randn(2, 4), torch.randn(2, 4), torch.randn(2, 4), torch.randn(2, 4))
+        delta_rule(
+            torch.randn(2, 4, device=dev),
+            torch.randn(2, 4, device=dev),
+            torch.randn(2, 4, device=dev),
+            torch.randn(2, 4, device=dev),
+            torch.randn(2, 4, device=dev),
+            torch.randn(2, 4, device=dev),
+        )
 
-    q = torch.randn(1, 2, 4, 4)
+    q = torch.randn(1, 2, 4, 4, device=dev)
     with pytest.raises(ValueError, match="bool reset_mask"):
-        delta_rule_chunkwise(q, q, q, q.abs() + 0.1, q.abs(), q.abs(), reset_mask=torch.zeros((1, 4), dtype=torch.long))
+        delta_rule_chunkwise(
+            q, q, q, q.abs() + 0.1, q.abs(), q.abs(), reset_mask=torch.zeros((1, 4), device=dev, dtype=torch.long)
+        )
 
 
 @pytest.mark.halu
@@ -248,8 +261,8 @@ def test_constant_corpus_zero_bpb_gate_and_extended_bigram_vocab(tmp_path: Path)
     )
     with ShardCorpus(shard_dir, split="train") as tr, ShardCorpus(shard_dir, split="val") as va:
         bigram = ByteBigram(vocab_size=256, smoothing=1.0).fit_corpus(tr)
-        mlp = ByteMLP(Phase1ModelConfig(vocab_size=256, context_len=8, embed_dim=8, hidden_dims=(16,)))
-        report = evaluate_phase1_gate(bigram, mlp, va, batch_size=16)
+        mlp = ByteMLP(Phase1ModelConfig(vocab_size=256, context_len=8, embed_dim=8, hidden_dims=(16,))).cuda()
+        report = evaluate_phase1_gate(bigram, mlp, va, batch_size=16, device="cuda")
         assert report.unigram_bpb == 0.0
         assert math.isfinite(report.bigram_reduction_pct)
         assert math.isfinite(report.mlp_reduction_pct)
@@ -270,15 +283,16 @@ def test_constant_corpus_zero_bpb_gate_and_extended_bigram_vocab(tmp_path: Path)
 @pytest.mark.eng
 def test_delta_rule_scalar_erase_f64_gradcheck_and_extreme_decay_reset() -> None:
     torch.manual_seed(12)
+    dev = torch.device("cuda")
     b, h, t, d = 1, 2, 7, 4
-    q = F.normalize(torch.randn(b, h, t, d, dtype=torch.float64), dim=-1).requires_grad_(True)
-    k = F.normalize(torch.randn(b, h, t, d, dtype=torch.float64), dim=-1).requires_grad_(True)
-    v = torch.randn(b, h, t, d, dtype=torch.float64, requires_grad=True)
-    a = torch.empty(b, h, t, d, dtype=torch.float64).uniform_(0.15, 0.95).requires_grad_(True)
-    e = torch.empty(b, h, t, 1, dtype=torch.float64).uniform_(0.1, 1.8).requires_grad_(True)
-    w = torch.empty(b, h, t, d, dtype=torch.float64).uniform_(0.1, 0.9).requires_grad_(True)
-    s0 = (torch.randn(b, h, d, d, dtype=torch.float64) * 0.1).requires_grad_(True)
-    reset = torch.zeros((b, t), dtype=torch.bool)
+    q = F.normalize(torch.randn(b, h, t, d, device=dev, dtype=torch.float64), dim=-1).requires_grad_(True)
+    k = F.normalize(torch.randn(b, h, t, d, device=dev, dtype=torch.float64), dim=-1).requires_grad_(True)
+    v = torch.randn(b, h, t, d, device=dev, dtype=torch.float64, requires_grad=True)
+    a = torch.empty(b, h, t, d, device=dev, dtype=torch.float64).uniform_(0.15, 0.95).requires_grad_(True)
+    e = torch.empty(b, h, t, 1, device=dev, dtype=torch.float64).uniform_(0.1, 1.8).requires_grad_(True)
+    w = torch.empty(b, h, t, d, device=dev, dtype=torch.float64).uniform_(0.1, 0.9).requires_grad_(True)
+    s0 = (torch.randn(b, h, d, d, device=dev, dtype=torch.float64) * 0.1).requires_grad_(True)
+    reset = torch.zeros((b, t), device=dev, dtype=torch.bool)
     reset[0, 4] = True
 
     assert torch.autograd.gradcheck(
@@ -292,14 +306,14 @@ def test_delta_rule_scalar_erase_f64_gradcheck_and_extreme_decay_reset() -> None
     )
 
     # Extreme near-zero decay before mid-chunk reset must not corrupt post-reset segment
-    a_ext = torch.full((1, 2, 8, 4), 0.9, dtype=torch.float32)
+    a_ext = torch.full((1, 2, 8, 4), 0.9, device=dev, dtype=torch.float32)
     a_ext[:, :, :4, :] = 1e-10
-    q32 = F.normalize(torch.randn(1, 2, 8, 4), dim=-1)
-    k32 = F.normalize(torch.randn(1, 2, 8, 4), dim=-1)
-    v32 = torch.randn(1, 2, 8, 4)
-    e32 = torch.ones(1, 2, 8, 1) * 0.5
-    w32 = torch.ones(1, 2, 8, 4) * 0.5
-    r8 = torch.zeros((1, 8), dtype=torch.bool)
+    q32 = F.normalize(torch.randn(1, 2, 8, 4, device=dev), dim=-1)
+    k32 = F.normalize(torch.randn(1, 2, 8, 4, device=dev), dim=-1)
+    v32 = torch.randn(1, 2, 8, 4, device=dev)
+    e32 = torch.ones(1, 2, 8, 1, device=dev) * 0.5
+    w32 = torch.ones(1, 2, 8, 4, device=dev) * 0.5
+    r8 = torch.zeros((1, 8), device=dev, dtype=torch.bool)
     r8[0, 4] = True
     o_rec, s_rec = delta_rule_recurrent(q32, k32, v32, a_ext, e32, w32, reset_mask=r8)
     o_chk, s_chk = delta_rule_chunkwise(q32, k32, v32, a_ext, e32, w32, reset_mask=r8, chunk_size=8)
@@ -310,18 +324,19 @@ def test_delta_rule_scalar_erase_f64_gradcheck_and_extreme_decay_reset() -> None
 @pytest.mark.eng
 def test_bf16_vs_fp32_parity_across_core_modules() -> None:
     torch.manual_seed(3)
-    norm = RMSNorm(64)
-    x = torch.randn(2, 8, 64, dtype=torch.float32) * 10.0
+    dev = torch.device("cuda")
+    norm = RMSNorm(64).to(dev)
+    x = torch.randn(2, 8, 64, device=dev, dtype=torch.float32) * 10.0
     y_f32 = norm(x)
     y_bf16 = norm(x.bfloat16())
     assert y_bf16.dtype == torch.bfloat16
     assert (y_bf16.float() - y_f32).abs().max().item() < 0.1
 
-    mlp = ByteMLP(Phase1ModelConfig(embed_dim=16, hidden_dims=(32, 16)))
-    ctx = torch.randint(0, 256, (8, 8), dtype=torch.long)
-    tgt = torch.randint(0, 256, (8,), dtype=torch.long)
+    mlp = ByteMLP(Phase1ModelConfig(embed_dim=16, hidden_dims=(32, 16))).to(dev)
+    ctx = torch.randint(0, 256, (8, 8), device=dev, dtype=torch.long)
+    tgt = torch.randint(0, 256, (8,), device=dev, dtype=torch.long)
     loss_f32 = mlp.compute_loss(ctx, tgt, z_loss_weight=1e-4)
-    mlp_bf16 = ByteMLP(mlp.config).bfloat16()
+    mlp_bf16 = ByteMLP(mlp.config).to(device=dev, dtype=torch.bfloat16)
     mlp_bf16.load_state_dict({k: v.bfloat16() for k, v in mlp.state_dict().items()})
     loss_bf16 = mlp_bf16.compute_loss(ctx, tgt, z_loss_weight=1e-4)
     assert torch.isfinite(loss_bf16.total_loss)
@@ -335,15 +350,16 @@ def test_bf16_vs_fp32_parity_across_core_modules() -> None:
 
 @pytest.mark.eng
 def test_scalar_erase_causality_and_streaming_step_parity() -> None:
+    dev = torch.device("cuda")
     b, h, t, d = 2, 2, 15, 8
-    q = F.normalize(torch.randn(b, h, t, d), dim=-1)
-    k = F.normalize(torch.randn(b, h, t, d), dim=-1)
-    v = torch.randn(b, h, t, d)
-    a = torch.empty(b, h, t, d).uniform_(0.2, 0.98)
-    e = torch.empty(b, h, t, 1).uniform_(0.1, 1.8)
-    w = torch.empty(b, h, t, d).uniform_(0.1, 0.9)
-    s0 = torch.randn(b, h, d, d) * 0.1
-    reset = torch.zeros((b, t), dtype=torch.bool)
+    q = F.normalize(torch.randn(b, h, t, d, device=dev), dim=-1)
+    k = F.normalize(torch.randn(b, h, t, d, device=dev), dim=-1)
+    v = torch.randn(b, h, t, d, device=dev)
+    a = torch.empty(b, h, t, d, device=dev).uniform_(0.2, 0.98)
+    e = torch.empty(b, h, t, 1, device=dev).uniform_(0.1, 1.8)
+    w = torch.empty(b, h, t, d, device=dev).uniform_(0.1, 0.9)
+    s0 = torch.randn(b, h, d, d, device=dev) * 0.1
+    reset = torch.zeros((b, t), device=dev, dtype=torch.bool)
     reset[0, 5] = True
 
     o1, s1 = delta_rule_chunkwise(q, k, v, a, e, w, initial_state=s0, reset_mask=reset, chunk_size=6)
@@ -409,7 +425,7 @@ def test_resource_scope_interrupts_cleanup_and_signal_restoration(monkeypatch: p
     # Simulated SIGTERM sets stop flag cleanly without raising inside signal handler,
     # then raise_if_stopped() unwinds LIFO callbacks and restores handlers at safe checkpoints.
     def _run_sigterm() -> None:
-        with ResourceScope(device="cpu", install_signals=True) as scope:
+        with ResourceScope(device="cuda", install_signals=True) as scope:
             scope.register(lambda: cleaned.append("first"))
             scope.register(lambda: cleaned.append("second"))
             os.kill(os.getpid(), signal.SIGTERM)
@@ -421,7 +437,7 @@ def test_resource_scope_interrupts_cleanup_and_signal_restoration(monkeypatch: p
         _run_sigterm()
     assert exc_info.value.signum == int(signal.SIGTERM)
     assert cleaned == ["second", "first"]
-    assert released == [("cpu", False)]
+    assert released == [("cuda", False)]
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
 
@@ -443,7 +459,7 @@ def test_resource_scope_interrupts_cleanup_and_signal_restoration(monkeypatch: p
         monitor=MonitorConfig(enabled=False, save_png=False),
     )
     with pytest.raises(RuntimeError, match="out of memory"):
-        train_phase1(shard_dir, out_dir, config=tcfg, device="cpu")
+        train_phase1(shard_dir, out_dir, config=tcfg, device="cuda")
 
     # No orphaned .tmp checkpoint dirs or leftover active handles
     assert not list((out_dir / "checkpoints").glob(".*.tmp.*"))
@@ -651,10 +667,11 @@ def test_cli_monitor_once_writes_single_png(tmp_path: Path) -> None:
 @pytest.mark.eng
 def test_torch_compile_fullgraph_on_core_blocks() -> None:
     torch._dynamo.reset()
-    emb = ByteEmbedding(16)
-    norm = RMSNorm(16)
-    loss_fn = ByteLoss(z_loss_weight=1e-4)
-    mlp = ByteMLP(Phase1ModelConfig(embed_dim=16, hidden_dims=(32,)))
+    dev = torch.device("cuda")
+    emb = ByteEmbedding(16).to(dev)
+    norm = RMSNorm(16).to(dev)
+    loss_fn = ByteLoss(z_loss_weight=1e-4).to(dev)
+    mlp = ByteMLP(Phase1ModelConfig(embed_dim=16, hidden_dims=(32,))).to(dev)
 
     def _core_fn(
         ids: torch.Tensor,
@@ -673,15 +690,15 @@ def test_torch_compile_fullgraph_on_core_blocks() -> None:
         return x, o, loss_out.total
 
     compiled = torch.compile(_core_fn, backend="aot_eager", fullgraph=True, dynamic=False)
-    ids = torch.randint(0, 256, (2, 8), dtype=torch.long)
-    targets = torch.randint(0, 256, (2,), dtype=torch.long)
-    q = F.normalize(torch.randn(2, 2, 8, 8), dim=-1)
-    k = F.normalize(torch.randn(2, 2, 8, 8), dim=-1)
-    v = torch.randn(2, 2, 8, 8)
-    a = torch.full((2, 2, 8, 8), 0.9)
-    e_scalar = torch.full((2, 2, 8, 1), 0.5)
-    e_vec = torch.full((2, 2, 8, 8), 0.5)
-    w = torch.full((2, 2, 8, 8), 0.5)
+    ids = torch.randint(0, 256, (2, 8), device=dev, dtype=torch.long)
+    targets = torch.randint(0, 256, (2,), device=dev, dtype=torch.long)
+    q = F.normalize(torch.randn(2, 2, 8, 8, device=dev), dim=-1)
+    k = F.normalize(torch.randn(2, 2, 8, 8, device=dev), dim=-1)
+    v = torch.randn(2, 2, 8, 8, device=dev)
+    a = torch.full((2, 2, 8, 8), 0.9, device=dev)
+    e_scalar = torch.full((2, 2, 8, 1), 0.5, device=dev)
+    e_vec = torch.full((2, 2, 8, 8), 0.5, device=dev)
+    w = torch.full((2, 2, 8, 8), 0.5, device=dev)
 
     x_out, o_out, tot = compiled(ids, targets, q, k, v, a, e_scalar, w)
     assert torch.isfinite(x_out).all()
@@ -693,48 +710,19 @@ def test_torch_compile_fullgraph_on_core_blocks() -> None:
 
 
 @pytest.mark.eng
-def test_torchtpu_probe_compile_and_cpu_staged_checkpoint(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    class FakeTPU:
-        @staticmethod
-        def is_available() -> bool:
-            return True
+def test_non_cuda_rejected_fail_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    for bad in ("cpu", "tpu", "mps", "xla"):
+        with pytest.raises(ValueError, match="Unsupported device"):
+            get_device(bad)
 
-        @staticmethod
-        def synchronize() -> None:
-            return None
-
-    monkeypatch.setattr(torch, "tpu", FakeTPU(), raising=False)
-    monkeypatch.setattr("mnemos.device.is_tpu_available", lambda: True)
-
-    tpu_dev = torch.device("cpu")
-    spec = probe_device("tpu") if False else None
-    assert spec is None
-
-    # Verify probe_device on mocked tpu DeviceType
-    monkeypatch.setattr("mnemos.device.get_device", lambda preferred=None: type("_FakeDev", (), {"type": "tpu"})())
-    tpu_spec = probe_device("tpu")
-    assert tpu_spec.backend == "tpu"
-    assert tpu_spec.supports_bf16 is True
-
-    calls: list[dict[str, object]] = []
-    monkeypatch.setattr(torch, "compile", lambda fn, **kw: calls.append(kw) or fn)
-    compile_step(lambda x: x, tpu_spec)
-    assert calls[-1] == {"backend": "tpu", "fullgraph": True, "dynamic": False}
-
-    # Verify load_safetensors_to_device stages via CPU on tpu device type
-    model = Linear(8, 8)
-    cfg = EngineConfig(d_model=16, n_heads=2, head_dim=8)
-    ckpt_dir = tmp_path / "tpu_ckpt"
-    save_checkpoint(ckpt_dir, model, cfg, step=1, save_rng=False)
-    loaded = load_safetensors_to_device(ckpt_dir / "weights.safetensors", tpu_dev)
-    assert torch.equal(loaded["weight"], model.weight)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        get_device("auto")
 
 
 @pytest.mark.eng
 def test_cli_gate_and_eval_smoke(tmp_path: Path) -> None:
-    rc = gate_cli_main(["-m", "halu", "--device", "cpu", "tests/test_config.py"])
+    rc = gate_cli_main(["-m", "halu", "--device", "cuda", "tests/test_config.py"])
     assert rc == 0
 
     shard_dir = _build_corpus_fixture(

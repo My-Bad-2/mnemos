@@ -44,19 +44,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--device",
         default=None,
-        help="Optional preferred device override (cpu, cuda, tpu).",
+        help="Optional CUDA device override (e.g. cuda, cuda:0).",
     )
     args, extra = parser.parse_known_args(argv)
 
     spec = probe_device(args.device)
     print(
-        f"MNEMOS v{__version__} · Phase 0 Gate · backend={spec.backend} "
-        f"(bf16={spec.supports_bf16}, tf32={spec.supports_tf32}, fla={spec.supports_fla})"
+        f"MNEMOS v{__version__} · Phase 0 Gate · device={spec.device} "
+        f"(bf16={spec.supports_bf16}, fp16={spec.supports_fp16}, tf32={spec.supports_tf32}, "
+        f"sdpa_flash={spec.supports_sdpa_flash})"
     )
 
     prev_device = os.environ.get("MNEMOS_DEVICE")
     if args.device is not None:
-        os.environ["MNEMOS_DEVICE"] = spec.backend
+        os.environ["MNEMOS_DEVICE"] = str(spec.device)
 
     try:
         return int(pytest.main(["-m", args.markers, "-v", *extra]))
