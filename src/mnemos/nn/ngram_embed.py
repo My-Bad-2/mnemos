@@ -22,8 +22,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from mnemos.config import VOCAB_SIZE, ModeFlag, Phase2ModelConfig, SpecialByte
-from mnemos.kernels import fused_ngram_hash, require_cuda
+from mnemos.config import VOCAB_SIZE, ModeFlag, Phase2ModelConfig, SourceTag, SpecialByte
+from mnemos.kernels import fused_byte_ngram_embed, fused_ngram_hash, require_cuda
 from mnemos.nn.layers import ByteEmbedding
 
 _BOS_ID: int = int(SpecialByte.BOS)  # 256
@@ -57,37 +57,17 @@ _LAG_PRIMES: tuple[int, ...] = (
     0x000F42F5,  # 1,000,181
 )
 
-_NGRAM_CONST_CACHE: dict[tuple[int, tuple[int, ...]], tuple[Tensor, Tensor, Tensor]] = {}
-
-
-def _get_ngram_constants(
+def _build_ngram_constants(
     orders: tuple[int, ...], device: torch.device
 ) -> tuple[Tensor, Tensor, Tensor]:
     max_order = orders[-1]
-    if torch.compiler.is_dynamo_compiling():
-        orders_t = torch.tensor(orders, dtype=torch.int64, device=device)
-        seeds_t = torch.tensor(
-            [_ORDER_SEEDS[i % len(_ORDER_SEEDS)] for i in range(len(orders))],
-            dtype=torch.int64,
-            device=device,
-        )
-        lag_primes_t = torch.tensor(_LAG_PRIMES[:max_order], dtype=torch.int64, device=device)
-        return orders_t, seeds_t, lag_primes_t
-
-    dev_idx = device.index if device.index is not None else 0
-    key = (dev_idx, orders)
-    cached = _NGRAM_CONST_CACHE.get(key)
-    if cached is not None:
-        return cached
-    with torch.inference_mode(False), torch.no_grad():
-        orders_t = torch.tensor(orders, dtype=torch.int64, device=device)
-        seeds_t = torch.tensor(
-            [_ORDER_SEEDS[i % len(_ORDER_SEEDS)] for i in range(len(orders))],
-            dtype=torch.int64,
-            device=device,
-        )
-        lag_primes_t = torch.tensor(_LAG_PRIMES[:max_order], dtype=torch.int64, device=device)
-    _NGRAM_CONST_CACHE[key] = (orders_t, seeds_t, lag_primes_t)
+    orders_t = torch.tensor(orders, dtype=torch.int64, device=device)
+    seeds_t = torch.tensor(
+        [_ORDER_SEEDS[i % len(_ORDER_SEEDS)] for i in range(len(orders))],
+        dtype=torch.int64,
+        device=device,
+    )
+    lag_primes_t = torch.tensor(_LAG_PRIMES[:max_order], dtype=torch.int64, device=device)
     return orders_t, seeds_t, lag_primes_t
 
 
@@ -106,6 +86,9 @@ def compute_ngram_bucket_ids(
     num_buckets: int,
     reset_mask: Tensor | None = None,
     cache: NGramCache | None = None,
+    orders_t: Tensor | None = None,
+    seeds_t: Tensor | None = None,
+    lag_primes_t: Tensor | None = None,
 ) -> tuple[Tensor, NGramCache]:
     """Compute BOS-isolated hashed n-gram bucket indices in a single Triton kernel."""
     require_cuda(byte_ids, "byte_ids")
@@ -141,7 +124,8 @@ def compute_ngram_bucket_ids(
     padded_ids = torch.cat((prev_bytes, ids), dim=1)  # (B, T + K)
     padded_resets = torch.cat((prev_resets, cur_resets), dim=1)  # (B, T + K)
     seg_ids = padded_resets.to(torch.int32).cumsum(dim=1)
-    orders_t, seeds_t, lag_primes_t = _get_ngram_constants(orders, ids.device)
+    if orders_t is None or seeds_t is None or lag_primes_t is None:
+        orders_t, seeds_t, lag_primes_t = _build_ngram_constants(orders, ids.device)
 
     stacked = fused_ngram_hash(
         padded_ids,
@@ -161,6 +145,10 @@ def compute_ngram_bucket_ids(
 
 class HashedNGramEmbedding(nn.Module):
     """Fused multi-order hashed n-gram byte embedding (`n=3,4,5,6 x 4096` buckets)."""
+
+    _orders_buf: Tensor
+    _seeds_buf: Tensor
+    _lag_primes_buf: Tensor
 
     def __init__(
         self,
@@ -185,6 +173,11 @@ class HashedNGramEmbedding(nn.Module):
         self.num_buckets = num_buckets
         self.init_std = init_std / math.sqrt(len(orders))
 
+        orders_t, seeds_t, lag_primes_t = _build_ngram_constants(orders, torch.device("cpu"))
+        self.register_buffer("_orders_buf", orders_t, persistent=False)
+        self.register_buffer("_seeds_buf", seeds_t, persistent=False)
+        self.register_buffer("_lag_primes_buf", lag_primes_t, persistent=False)
+
         self.table = nn.Embedding(len(orders) * num_buckets, d_model)
         self.reset_parameters()
 
@@ -207,6 +200,9 @@ class HashedNGramEmbedding(nn.Module):
             num_buckets=self.num_buckets,
             reset_mask=reset_mask,
             cache=cache,
+            orders_t=self._orders_buf,
+            seeds_t=self._seeds_buf,
+            lag_primes_t=self._lag_primes_buf,
         )
         bsz, seq_len, num_orders = bucket_ids.shape
         emb = F.embedding_bag(
@@ -266,6 +262,38 @@ class MnemosByteEmbedding(nn.Module):
         reset_mask: Tensor | None = None,
         cache: NGramCache | None = None,
     ) -> tuple[Tensor, NGramCache | None]:
+        if (
+            self.ngram_embed is not None
+            and byte_ids.is_cuda
+            and source_tags is None
+            and isinstance(mode, (int, ModeFlag))
+            and self.byte_embed.byte_table.weight.dtype != torch.float64
+        ):
+            bucket_ids, next_cache = compute_ngram_bucket_ids(
+                byte_ids,
+                orders=self.ngram_embed.orders,
+                num_buckets=self.ngram_embed.num_buckets,
+                reset_mask=reset_mask,
+                cache=cache,
+                orders_t=self.ngram_embed._orders_buf,
+                seeds_t=self.ngram_embed._seeds_buf,
+                lag_primes_t=self.ngram_embed._lag_primes_buf,
+            )
+            static_bias = (
+                self.byte_embed.source_table.weight[int(SourceTag.DOCUMENT)]
+                + self.byte_embed.mode_table.weight[int(ModeFlag(mode))]
+            )
+            out = fused_byte_ngram_embed(
+                byte_ids,
+                self.byte_embed.utf8_role_lut,
+                bucket_ids,
+                self.byte_embed.byte_table.weight,
+                self.byte_embed.role_table.weight,
+                self.ngram_embed.table.weight,
+                static_bias,
+            )
+            return out, next_cache
+
         out = self.byte_embed(byte_ids, source_tags=source_tags, mode=mode)
         if self.ngram_embed is None:
             return out, None

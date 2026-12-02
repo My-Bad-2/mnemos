@@ -113,6 +113,16 @@ def _format_sci_tick(value: float, _pos: Any = None) -> str:
     return f"{value:.1e}"
 
 
+def _format_zloss_tick(value: float, _pos: Any = None) -> str:
+    if not math.isfinite(value):
+        return ""
+    if value == 0.0:
+        return "0"
+    if abs(value) < 1e-2:
+        return f"{value:.2e}"
+    return f"{value:.3g}"
+
+
 def _ema_update(prev: float | None, value: float, alpha: float) -> float | None:
     if not math.isfinite(value):
         return prev
@@ -406,6 +416,7 @@ class LiveTrainingMonitor:
             for twin in (ax_zloss, ax_lr, ax_ms):
                 self._style_twin_axis(twin)
                 twin.set_autoscale_on(False)
+            ax_zloss.yaxis.set_major_formatter(FuncFormatter(_format_zloss_tick))
             ax_lr.yaxis.set_major_formatter(sci_formatter)
 
             # Panel 1: Bits per Byte
@@ -438,13 +449,13 @@ class LiveTrainingMonitor:
             )
             ax_loss.set_ylabel("CE (nats)", color=_C_CE, fontsize=9)
             ax_loss.set_xlabel("Step", color=_FG_MUTED, fontsize=9)
-            ax_zloss.set_ylabel("Z-Loss", color=_C_ROSE, fontsize=9)
+            ax_zloss.set_ylabel("Weighted Z-Loss", color=_C_ROSE, fontsize=9)
             (self._lines["ce_raw"],) = ax_loss.plot(
                 [], [], color=_C_RAW, alpha=0.28, lw=1.0, label="CE raw"
             )
             (self._lines["ce_ema"],) = ax_loss.plot([], [], color=_C_CE, lw=1.9, label="CE EMA")
             (self._lines["z_loss"],) = ax_zloss.plot(
-                [], [], color=_C_ROSE, lw=1.4, alpha=0.9, label="Z-Loss"
+                [], [], color=_C_ROSE, lw=1.4, alpha=0.9, label="Weighted Z-Loss"
             )
             self._place_legend(ax_loss, twin=ax_zloss)
 

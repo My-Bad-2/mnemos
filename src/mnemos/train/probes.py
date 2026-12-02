@@ -24,17 +24,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 
 from mnemos.config import SpecialByte
 from mnemos.data.sequence_loader import PackedSequenceLoader
 from mnemos.device import autocast_ctx, probe_device
 from mnemos.infer import ByteGenerator, GenerationConfig, MixerLMAdapter
+from mnemos.kernels import fused_ce_z_loss
 from mnemos.models.bigram import LN2
 from mnemos.train.eval import EvalResult
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from torch import Tensor
 
@@ -161,6 +161,7 @@ def evaluate_mixer_bpb(
     device: torch.device | str = "cuda",
     max_bytes: int | None = None,
     use_autocast: bool = False,
+    forward_fn: Callable[[Tensor, Tensor, Tensor | None, Tensor | None], Tensor] | None = None,
 ) -> EvalResult:
     """Compute exact byte-weighted BPB for `MnemosMixerLM` over `corpus` (excludes BOS targets)."""
     if max_bytes is not None and max_bytes < 1:
@@ -185,6 +186,8 @@ def evaluate_mixer_bpb(
         drop_last=False,
         prefetch_batches=2,
         device=dev,
+        chunk_size=model.config.chunk_size,
+        stratified_max_bytes=max_bytes,
     ) as loader:
         try:
             for batch in loader:
@@ -193,35 +196,38 @@ def evaluate_mixer_bpb(
 
                 amp_ctx = autocast_ctx(amp_spec) if amp_spec is not None else nullcontext()
                 with amp_ctx:
-                    logits = model(
-                        batch.input_ids,
-                        reset_mask=batch.reset_mask,
-                        scan_mode="chunkwise",
-                        return_cache=False,
-                    )
-                logits_f32 = logits.float() if logits.dtype != torch.float32 else logits
+                    if forward_fn is not None and batch.input_ids.shape[0] == batch_size:
+                        logits = forward_fn(
+                            batch.input_ids,
+                            batch.reset_mask,
+                            batch.cu_seqlens,
+                            batch.chunk_indices,
+                        )
+                    else:
+                        logits = model(
+                            batch.input_ids,
+                            reset_mask=batch.reset_mask,
+                            cu_seqlens=batch.cu_seqlens,
+                            chunk_indices=batch.chunk_indices,
+                            scan_mode="chunkwise",
+                            return_cache=False,
+                        )
+                valid = batch.targets < _BOS_ID
+                wt_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+                _, _, per_tok_ce = fused_ce_z_loss(
+                    logits, batch.targets, valid.to(dtype=wt_dtype)
+                )
                 if max_bytes is not None and (total_bytes + batch.num_bytes) > max_bytes:
                     keep = max_bytes - total_bytes
                     if keep <= 0:
                         break
-                    valid = batch.targets < _BOS_ID
-                    flat_ce = F.cross_entropy(
-                        logits_f32[valid][:keep],
-                        batch.targets[valid][:keep],
-                        reduction="sum",
-                    )
-                    total_nats_t = total_nats_t + flat_ce.to(acc_dtype)
+                    total_nats_t = total_nats_t + per_tok_ce[valid][:keep].to(acc_dtype).sum()
                     total_bytes += keep
                     break
 
-                masked_targets = torch.where(batch.targets < _BOS_ID, batch.targets, -100)
-                flat_ce = F.cross_entropy(
-                    logits_f32.reshape(-1, logits_f32.shape[-1]),
-                    masked_targets.reshape(-1),
-                    ignore_index=-100,
-                    reduction="sum",
-                )
-                total_nats_t = total_nats_t + flat_ce.to(acc_dtype)
+                total_nats_t = total_nats_t + torch.where(
+                    valid, per_tok_ce.to(acc_dtype), 0.0
+                ).sum()
                 total_bytes += batch.num_bytes
 
                 if max_bytes is not None and total_bytes >= max_bytes:

@@ -370,6 +370,203 @@ def _causal_conv_bwd_dx_kernel(
     )
 
 
+@triton.autotune(
+    configs=[
+        triton.Config({}, num_warps=2),
+        triton.Config({}, num_warps=4),
+    ],
+    key=["D", "HAS_RESET", "BLOCK_T", "NEED_QKV", "NEED_W", "NEED_GATES"],
+)
+@triton.jit
+def _conv_silu_norm_gates_bwd_fused_k4_kernel(
+    qkv_ptr,
+    w_ptr,
+    gates_ptr,
+    reset_ptr,
+    dq_ptr,
+    dk_ptr,
+    dv_ptr,
+    dg_ptr,
+    dbeta_ptr,
+    dqkv_ptr,
+    dgates_ptr,
+    dw_partial_ptr,
+    T,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    G_STRIDE: tl.constexpr,
+    eps: tl.constexpr,
+    LOG_MIN_DECAY: tl.constexpr,
+    HAS_RESET: tl.constexpr,
+    NEED_QKV: tl.constexpr,
+    NEED_W: tl.constexpr,
+    NEED_GATES: tl.constexpr,
+    HAS_GATE_PAD: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    """Single-pass K=4 backward kernel keeping conv/dconv windows & dw accumulators in registers."""
+    pid_bt = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_stream = tl.program_id(2)
+
+    num_t_blocks = tl.cdiv(T, BLOCK_T)
+    b_idx = pid_bt // num_t_blocks
+    t_block = pid_bt % num_t_blocks
+    t_start = t_block * BLOCK_T
+    t_end = tl.minimum(T, t_start + BLOCK_T)
+    u_hi = tl.minimum(T - 1, t_end + 2)
+
+    d_offs = tl.arange(0, BLOCK_D)
+    d_mask = d_offs < D
+    total_d = H * D
+    c_offs = pid_stream * total_d + pid_h * D + d_offs
+    qkv_stride = 3 * total_d
+
+    w0 = tl.load(w_ptr + c_offs * 4 + 3, mask=d_mask, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + c_offs * 4 + 2, mask=d_mask, other=0.0).to(tl.float32)
+    w2 = tl.load(w_ptr + c_offs * 4 + 1, mask=d_mask, other=0.0).to(tl.float32)
+    w3 = tl.load(w_ptr + c_offs * 4 + 0, mask=d_mask, other=0.0).to(tl.float32)
+
+    dw0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dw1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dw2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dw3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+    dc1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dc2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dc3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+    b_row = b_idx * T
+    x0 = tl.load(
+        qkv_ptr + (b_row + u_hi) * qkv_stride + c_offs,
+        mask=(u_hi >= 0) & d_mask,
+        other=0.0,
+    ).to(tl.float32)
+    x1 = tl.load(
+        qkv_ptr + (b_row + (u_hi - 1)) * qkv_stride + c_offs,
+        mask=((u_hi - 1) >= 0) & d_mask,
+        other=0.0,
+    ).to(tl.float32)
+    x2 = tl.load(
+        qkv_ptr + (b_row + (u_hi - 2)) * qkv_stride + c_offs,
+        mask=((u_hi - 2) >= 0) & d_mask,
+        other=0.0,
+    ).to(tl.float32)
+    x3 = tl.load(
+        qkv_ptr + (b_row + (u_hi - 3)) * qkv_stride + c_offs,
+        mask=((u_hi - 3) >= 0) & d_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    r0 = tl.load(reset_ptr + b_row + u_hi, mask=(u_hi >= 0), other=1) if HAS_RESET else 0
+    r1 = tl.load(reset_ptr + b_row + (u_hi - 1), mask=((u_hi - 1) >= 0), other=1) if HAS_RESET else 0
+    r2 = tl.load(reset_ptr + b_row + (u_hi - 2), mask=((u_hi - 2) >= 0), other=1) if HAS_RESET else 0
+
+    pad_cols = 2 * H + total_d + d_offs
+    pad_mask = pad_cols < G_STRIDE
+
+    n_iters = u_hi - t_start + 1
+    for step in range(n_iters):
+        u = u_hi - step
+        a1 = (u >= 1) & ((r0 == 0) if HAS_RESET else True)
+        a2 = a1 & (u >= 2) & ((r1 == 0) if HAS_RESET else True)
+        a3 = a2 & (u >= 3) & ((r2 == 0) if HAS_RESET else True)
+
+        t1 = tl.where(a1, x1, 0.0)
+        t2 = tl.where(a2, x2, 0.0)
+        t3 = tl.where(a3, x3, 0.0)
+        conv_acc = x0 * w0 + t1 * w1 + t2 * w2 + t3 * w3
+
+        sig = tl.sigmoid(conv_acc)
+        act = conv_acc * sig
+        dsilu = sig * (1.0 + conv_acc * (1.0 - sig))
+        tok = b_row + u
+
+        if pid_stream < 2:
+            dout_ptr = dq_ptr if pid_stream == 0 else dk_ptr
+            dout = tl.load(
+                dout_ptr + (tok * H + pid_h) * D + d_offs, mask=d_mask, other=0.0
+            ).to(tl.float32)
+            raw_norm = tl.sqrt(tl.sum(act * act, axis=0))
+            inv_norm = 1.0 / tl.maximum(raw_norm, eps)
+            q_normed = tl.where(d_mask, act * inv_norm, 0.0)
+            proj = tl.sum(dout * q_normed, axis=0)
+            d_act = tl.where(raw_norm > eps, (dout - q_normed * proj) * inv_norm, dout * inv_norm)
+        else:
+            dv_eff = tl.load(
+                dv_ptr + (tok * H + pid_h) * D + d_offs, mask=d_mask, other=0.0
+            ).to(tl.float32)
+            dg_val = tl.load(dg_ptr + tok * H + pid_h).to(tl.float32)
+            dbeta_val = tl.load(dbeta_ptr + tok * H + pid_h).to(tl.float32)
+            gate_row = gates_ptr + tok * G_STRIDE
+            a_raw = tl.load(gate_row + pid_h).to(tl.float32)
+            e_raw = tl.load(gate_row + H + pid_h).to(tl.float32)
+            w_raw = tl.load(
+                gate_row + 2 * H + pid_h * D + d_offs, mask=d_mask, other=0.0
+            ).to(tl.float32)
+
+            logsig_a = tl.minimum(a_raw, 0.0) - tl.log(1.0 + tl.exp(-tl.abs(a_raw)))
+            d_a_raw = tl.where(logsig_a >= LOG_MIN_DECAY, dg_val * tl.sigmoid(-a_raw), 0.0)
+            sig_e = tl.sigmoid(e_raw)
+            beta_val = 2.0 * sig_e
+            beta_safe = tl.maximum(beta_val, 1e-6)
+            w_sig = tl.sigmoid(w_raw)
+            v_eff = tl.where(d_mask, (w_sig / beta_safe) * act, 0.0)
+            d_act = dv_eff * (w_sig / beta_safe)
+            d_w_raw = (dv_eff * (act / beta_safe)) * w_sig * (1.0 - w_sig)
+            d_beta_v = tl.sum(tl.where(d_mask, dv_eff * v_eff, 0.0), axis=0)
+            d_e_raw = (
+                dbeta_val + tl.where(beta_val >= 1e-6, -d_beta_v / beta_safe, 0.0)
+            ) * (2.0 * sig_e * (1.0 - sig_e))
+
+            if NEED_GATES & (u < t_end):
+                dgate_row = dgates_ptr + tok * G_STRIDE
+                tl.store(dgate_row + pid_h, d_a_raw)
+                tl.store(dgate_row + H + pid_h, d_e_raw)
+                tl.store(dgate_row + 2 * H + pid_h * D + d_offs, d_w_raw, mask=d_mask)
+                if HAS_GATE_PAD & (pid_h == 0):
+                    tl.store(dgate_row + pad_cols, 0.0, mask=pad_mask)
+
+        dc0 = tl.where(d_mask, d_act * dsilu, 0.0)
+        if u < t_end:
+            if NEED_QKV:
+                dx = dc0 * w0 + dc1 * w1 + dc2 * w2 + dc3 * w3
+                tl.store(dqkv_ptr + tok * qkv_stride + c_offs, dx, mask=d_mask)
+            if NEED_W:
+                dw0 += dc0 * x0
+                dw1 += dc0 * t1
+                dw2 += dc0 * t2
+                dw3 += dc0 * t3
+
+        not_r = (r0 == 0) if HAS_RESET else True
+        dc3 = tl.where(not_r, dc2, 0.0)
+        dc2 = tl.where(not_r, dc1, 0.0)
+        dc1 = tl.where(not_r, dc0, 0.0)
+
+        x0 = x1
+        x1 = x2
+        x2 = x3
+        nx = u - 4
+        x3 = tl.load(
+            qkv_ptr + (b_row + nx) * qkv_stride + c_offs,
+            mask=(nx >= 0) & d_mask,
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_RESET:
+            r0 = r1
+            r1 = r2
+            nr = u - 3
+            r2 = tl.load(reset_ptr + b_row + nr, mask=(nr >= 0), other=1)
+
+    if NEED_W:
+        base_dw = (pid_bt * qkv_stride + c_offs) * 4
+        tl.store(dw_partial_ptr + base_dw + 3, dw0, mask=d_mask)
+        tl.store(dw_partial_ptr + base_dw + 2, dw1, mask=d_mask)
+        tl.store(dw_partial_ptr + base_dw + 1, dw2, mask=d_mask)
+        tl.store(dw_partial_ptr + base_dw + 0, dw3, mask=d_mask)
+
+
 @torch.library.custom_op("mnemos::conv_silu_norm_gates_fwd", mutates_args=())
 def _conv_silu_norm_gates_fwd_op(
     qkv_raw: Tensor,
@@ -399,10 +596,19 @@ def _conv_silu_norm_gates_fwd_op(
     block_d = max(16, int(triton.next_power_of_2(head_dim)))
     has_reset = reset_c is not None
     reset_arg = reset_c if reset_c is not None else qkv_c
-    def grid(meta: dict[str, int]) -> tuple[int, int, int]:
-        return (bsz * int(triton.cdiv(seq_len, meta["BLOCK_T"])), n_heads, 3)
+    det = torch.are_deterministic_algorithms_enabled()
+    kernel = cast(
+        "Any",
+        _conv_silu_norm_gates_fwd_kernel.fn if det else _conv_silu_norm_gates_fwd_kernel,
+    )
+    grid = (
+        (bsz * int(triton.cdiv(seq_len, 64)), n_heads, 3)
+        if det
+        else lambda meta: (bsz * int(triton.cdiv(seq_len, meta["BLOCK_T"])), n_heads, 3)
+    )
+    extra_kw: dict[str, int] = {"BLOCK_T": 64, "num_warps": 4} if det else {}
 
-    cast("Any", _conv_silu_norm_gates_fwd_kernel)[grid](
+    kernel[grid](
         qkv_c,
         w_c,
         gates_c,
@@ -421,6 +627,7 @@ def _conv_silu_norm_gates_fwd_op(
         LOG_MIN_DECAY=_LOG_MIN_DECAY,
         HAS_RESET=has_reset,
         BLOCK_D=block_d,
+        **extra_kw,
     )
     return q_out, k_out, v_out, g_out, beta_out
 
@@ -491,6 +698,70 @@ def _conv_silu_norm_gates_bwd_op(
         else torch.zeros((1, total_tokens, n_heads), device=qkv_c.device, dtype=torch.float32)
     )
     dbeta_c = dbeta.contiguous() if dbeta is not None else torch.zeros_like(dg_c)
+
+    total_d = n_heads * head_dim
+    if conv_kernel == 4 and g_stride <= 2 * n_heads + total_d + max(16, int(triton.next_power_of_2(head_dim))):
+        block_t = 64 if seq_len <= 64 else 128
+        block_d = max(16, int(triton.next_power_of_2(head_dim)))
+        num_bt = bsz * int(triton.cdiv(seq_len, block_t))
+        d_qkv_raw = (
+            torch.empty_like(qkv_c)
+            if need_qkv
+            else torch.empty(0, device=qkv_c.device, dtype=qkv_c.dtype)
+        )
+        dgates = (
+            torch.empty_like(gates_c)
+            if need_gates
+            else torch.empty((1, 1, 1), device=qkv_c.device, dtype=gates_c.dtype)
+        )
+        dw_partial = (
+            torch.empty((num_bt, channels, 4), device=qkv_c.device, dtype=torch.float32)
+            if need_w
+            else torch.empty((1, 1, 1), device=qkv_c.device, dtype=torch.float32)
+        )
+        has_gate_pad = g_stride > (2 * n_heads + total_d)
+        det = torch.are_deterministic_algorithms_enabled()
+        bwd_kernel = cast(
+            "Any",
+            _conv_silu_norm_gates_bwd_fused_k4_kernel.fn
+            if det
+            else _conv_silu_norm_gates_bwd_fused_k4_kernel,
+        )
+        bwd_extra: dict[str, int] = {"num_warps": 4} if det else {}
+        bwd_kernel[(num_bt, n_heads, 3)](
+            qkv_c,
+            w_c,
+            gates_c,
+            reset_arg,
+            dq_c,
+            dk_c,
+            dv_c,
+            dg_c,
+            dbeta_c,
+            d_qkv_raw,
+            dgates,
+            dw_partial,
+            seq_len,
+            H=n_heads,
+            D=head_dim,
+            G_STRIDE=g_stride,
+            eps=eps,
+            LOG_MIN_DECAY=_LOG_MIN_DECAY,
+            HAS_RESET=has_reset,
+            NEED_QKV=need_qkv,
+            NEED_W=need_w,
+            NEED_GATES=need_gates,
+            HAS_GATE_PAD=has_gate_pad,
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+            **bwd_extra,
+        )
+        d_conv_w = (
+            dw_partial.sum(dim=0).unsqueeze(1).to(w_c.dtype)
+            if need_w
+            else torch.empty(0, device=qkv_c.device, dtype=w_c.dtype)
+        )
+        return d_qkv_raw, d_conv_w, dgates
 
     block_t = 32
     block_d = max(16, int(triton.next_power_of_2(head_dim)))

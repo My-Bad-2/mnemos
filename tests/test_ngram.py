@@ -141,3 +141,33 @@ def test_byte_mlp_single_batch_overfit_under_0_1_bpb() -> None:
             break
 
     assert final_bpb < 0.1, f"Expected single-batch overfit BPB < 0.1, got {final_bpb:.4f}"
+
+
+@pytest.mark.eng
+def test_byte_mlp_default_weighted_z_loss_and_cli_flag(tmp_path: Path) -> None:
+    from mnemos.cli.train import build_parser
+
+    torch.manual_seed(7)
+    dev = torch.device("cuda")
+    model = ByteMLP(Phase1ModelConfig(embed_dim=16, hidden_dims=(32, 16))).to(dev)
+    model.eval()
+    context = torch.randint(0, 256, (8, 8), device=dev, dtype=torch.long)
+    target = torch.randint(0, 256, (8,), device=dev, dtype=torch.long)
+
+    with torch.no_grad():
+        logits = model(context)
+        ref_z_raw = torch.logsumexp(logits.float(), dim=-1).square().mean()
+
+    out_def = model.compute_loss(context, target)
+    assert float(out_def.z_loss.item()) > 0.0
+    assert torch.allclose(out_def.z_loss, 1e-4 * ref_z_raw, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(out_def.total_loss, out_def.ce_loss + out_def.z_loss, atol=1e-6, rtol=1e-6)
+
+    out_zero = model.compute_loss(context, target, z_loss_weight=0.0)
+    assert float(out_zero.z_loss.item()) == 0.0
+    assert torch.allclose(out_zero.total_loss, out_zero.ce_loss, atol=1e-6, rtol=1e-6)
+
+    args = build_parser().parse_args(
+        ["--shard-dir", str(tmp_path), "--output-dir", str(tmp_path / "out"), "--z-loss-weight", "0.002"]
+    )
+    assert args.z_loss_weight == pytest.approx(0.002)

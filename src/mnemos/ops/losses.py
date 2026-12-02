@@ -29,7 +29,7 @@ _INV_LN2: float = 1.0 / math.log(2.0)
 
 @dataclass(frozen=True, slots=True)
 class ByteLossOutput:
-    """Structured loss outputs; all scalars stay on CUDA."""
+    """Structured loss outputs (`z_loss` is weighted by `z_loss_weight`); all scalars stay on CUDA."""
 
     total: Tensor
     ce_loss: Tensor
@@ -60,7 +60,10 @@ def byte_cross_entropy_with_z_loss(
     z_loss_weight: float = 1e-4,
     ignore_index: int = int(SpecialByte.PAD),
 ) -> ByteLossOutput:
-    """Fused Triton logsumexp cross-entropy + z-loss with exact zero-gradient provenance masking."""
+    """Fused Triton logsumexp cross-entropy + weighted z-loss with exact zero-gradient provenance masking.
+
+    Returns `z_loss = z_loss_weight * mean(logsumexp(logits)^2)` so `total == ce_loss + z_loss`.
+    """
     require_cuda(logits, "logits")
     if logits.ndim != 3:
         raise ValueError(f"Expected logits of shape (B, T, V), got {tuple(logits.shape)}.")
@@ -104,8 +107,8 @@ def byte_cross_entropy_with_z_loss(
     ce_loss, z_raw, per_byte_ce = fused_ce_z_loss(logits, targets, weights)
     active_weight = weights.sum()
     if z_loss_weight != 0.0:
-        z_loss = z_raw
-        total = ce_loss + z_loss_weight * z_loss
+        z_loss = z_raw * z_loss_weight
+        total = ce_loss + z_loss
     else:
         z_loss = ce_loss.new_zeros(())
         total = ce_loss

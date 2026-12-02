@@ -15,16 +15,24 @@ Copyright [2026] [Yash Verma]
 
 from __future__ import annotations
 
+import torch
 from torch import Tensor, nn
 
-from mnemos.kernels import fused_swiglu
+from mnemos.kernels import fused_swiglu, fused_swiglu_down, fused_swiglu_ffn_selective
 from mnemos.nn.layers import Linear
 
 
 class SwiGLU(nn.Module):
     """Fused Triton SwiGLU feedforward block over a single `d -> 2*hidden` GEMM."""
 
-    def __init__(self, d_model: int, hidden_dim: int, *, residual_depth: int | None = None) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        hidden_dim: int,
+        *,
+        residual_depth: int | None = None,
+        selective_checkpoint: bool = False,
+    ) -> None:
         super().__init__()
         if d_model <= 0 or hidden_dim <= 0:
             raise ValueError(
@@ -33,6 +41,7 @@ class SwiGLU(nn.Module):
 
         self.d_model = d_model
         self.hidden_dim = hidden_dim
+        self.selective_checkpoint = bool(selective_checkpoint)
         self.gate_up_proj = Linear(d_model, 2 * hidden_dim, bias=False, use_muon=True)
         self.down_proj = Linear(
             hidden_dim, d_model, bias=False, residual_depth=residual_depth, use_muon=True
@@ -43,4 +52,8 @@ class SwiGLU(nn.Module):
         self.down_proj.reset_parameters()
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.down_proj(fused_swiglu(self.gate_up_proj(x)))
+        if x.dtype == torch.float64 or not torch.is_grad_enabled():
+            return self.down_proj(fused_swiglu(self.gate_up_proj(x)))
+        if self.training and self.selective_checkpoint:
+            return fused_swiglu_ffn_selective(x, self.gate_up_proj.weight, self.down_proj.weight)
+        return fused_swiglu_down(self.gate_up_proj(x), self.down_proj.weight)

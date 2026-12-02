@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 from safetensors.torch import save_file as save_safetensors_torch
 
@@ -80,6 +82,8 @@ class _Phase2LossWrapper(torch.nn.Module):
         input_ids: torch.Tensor,
         targets: torch.Tensor,
         reset_mask: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        chunk_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         out = self.inner.compute_loss(
             input_ids,
@@ -87,6 +91,8 @@ class _Phase2LossWrapper(torch.nn.Module):
             reset_mask=reset_mask,
             z_loss_weight=self.z_loss_weight,
             scan_mode="chunkwise",
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
         return out.total_loss, out.ce_loss, out.z_loss, out.bpb
 
@@ -368,6 +374,7 @@ def train_phase2(
             device=dev,
             rank=dist_ctx.rank,
             world_size=dist_ctx.world_size,
+            chunk_size=cfg.model.chunk_size,
         )
         scope.register(loader.close)
 
@@ -391,27 +398,72 @@ def train_phase2(
                 input_ids: torch.Tensor,
                 targets: torch.Tensor,
                 reset_mask: torch.Tensor,
+                cu_seqlens: torch.Tensor | None,
+                chunk_indices: torch.Tensor | None,
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
                 if train_module is not None:
-                    return train_module(input_ids, targets, reset_mask)
+                    return train_module(
+                        input_ids, targets, reset_mask, cu_seqlens, chunk_indices
+                    )
                 out = raw_model.compute_loss(
                     input_ids,
                     targets,
                     reset_mask=reset_mask,
                     z_loss_weight=cfg.z_loss_weight,
                     scan_mode="chunkwise",
+                    cu_seqlens=cu_seqlens,
+                    chunk_indices=chunk_indices,
                 )
                 return out.total_loss, out.ce_loss, out.z_loss, out.bpb
 
-            if use_compile:
-                raw_model.embed.forward = compile_step(
-                    raw_model.embed.forward,
-                    spec,
-                    enable=True,
-                    fullgraph=True,
-                    dynamic=False,
+            loss_step_fn = compile_step(
+                _forward_and_loss,
+                spec,
+                enable=use_compile,
+                fullgraph=True,
+                dynamic=False,
+            )
+
+            def _eval_forward_raw(
+                input_ids: torch.Tensor,
+                reset_mask: torch.Tensor,
+                cu_seqlens: torch.Tensor | None,
+                chunk_indices: torch.Tensor | None,
+            ) -> torch.Tensor:
+                return cast(
+                    "torch.Tensor",
+                    raw_model(
+                        input_ids,
+                        reset_mask=reset_mask,
+                        cu_seqlens=cu_seqlens,
+                        chunk_indices=chunk_indices,
+                        scan_mode="chunkwise",
+                        return_cache=False,
+                    ),
                 )
-            loss_step_fn = _forward_and_loss
+
+            compiled_eval_core = compile_step(
+                _eval_forward_raw,
+                spec,
+                enable=use_compile,
+                fullgraph=True,
+                dynamic=False,
+            )
+
+            def _eval_forward_fn(
+                input_ids: torch.Tensor,
+                reset_mask: torch.Tensor,
+                cu_seqlens: torch.Tensor | None,
+                chunk_indices: torch.Tensor | None,
+            ) -> torch.Tensor:
+                if use_compile:
+                    if cu_seqlens is not None and cu_seqlens.shape[0] > 1:
+                        torch._dynamo.mark_dynamic(cu_seqlens, 0)
+                    if chunk_indices is not None and chunk_indices.shape[0] > 1:
+                        torch._dynamo.mark_dynamic(chunk_indices, 0)
+                return compiled_eval_core(input_ids, reset_mask, cu_seqlens, chunk_indices)
+
+            eval_forward_fn = _eval_forward_fn if use_compile else None
 
             eff_total_bytes: int | None = cfg.total_bytes
             if cfg.epochs is not None:
@@ -538,10 +590,20 @@ def train_phase2(
                     with sync_ctx:
                         amp_ctx = autocast_ctx(spec) if use_amp else nullcontext()
                         with amp_ctx:
+                            if use_compile:
+                                if batch.cu_seqlens is not None and batch.cu_seqlens.shape[0] > 1:
+                                    torch._dynamo.mark_dynamic(batch.cu_seqlens, 0)
+                                if (
+                                    batch.chunk_indices is not None
+                                    and batch.chunk_indices.shape[0] > 1
+                                ):
+                                    torch._dynamo.mark_dynamic(batch.chunk_indices, 0)
                             tot, ce_t, z_t, bpb_t = loss_step_fn(
                                 batch.input_ids,
                                 batch.targets,
                                 batch.reset_mask,
+                                batch.cu_seqlens,
+                                batch.chunk_indices,
                             )
                         scaler.scale_loss(tot * inv_accum).backward()
                     micro_count += 1
@@ -612,10 +674,11 @@ def train_phase2(
                             raw_model,
                             val_corpus,
                             seq_len=cfg.seq_len,
-                            batch_size=max(1, cfg.batch_size // 2),
+                            batch_size=max(cfg.batch_size, min(64, cfg.batch_size * 2)),
                             device=dev,
                             max_bytes=val_max_bytes,
                             use_autocast=use_amp,
+                            forward_fn=eval_forward_fn,
                         )
                         raw_model.train()
                         if logger is not None and monitor is not None:

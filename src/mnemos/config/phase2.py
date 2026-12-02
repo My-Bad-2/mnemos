@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -53,7 +53,28 @@ class Phase2ModelConfig(BaseModel):
     decay_bias_init: float = 4.0
     rms_norm_eps: float = Field(default=1e-6, gt=0.0)
     tie_embeddings: bool = False
-    grad_checkpointing: bool = False
+    grad_checkpointing: bool | Literal["selective"] = False
+
+    @field_validator("grad_checkpointing", mode="before")
+    @classmethod
+    def _coerce_grad_checkpointing(cls, value: object) -> bool | Literal["selective"]:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in {"none", "off", "false"}:
+                return False
+            if norm in {"full", "on", "true"}:
+                return True
+            if norm == "selective":
+                return "selective"
+        return value  # type: ignore[return-value]
+
+    @property
+    def use_full_checkpointing(self) -> bool:
+        return self.grad_checkpointing is True
+
+    @property
+    def use_selective_checkpointing(self) -> bool:
+        return self.grad_checkpointing == "selective"
 
     @field_validator("ngram_orders")
     @classmethod
@@ -131,7 +152,7 @@ class Phase2TrainConfig(BaseModel):
     beta2: float = Field(default=0.95, gt=0.0, lt=1.0)
     weight_decay: float = Field(default=0.1, ge=0.0)
     grad_clip: float = Field(default=1.0, gt=0.0)
-    z_loss_weight: float = Field(default=0.0, ge=0.0)
+    z_loss_weight: float = Field(default=1e-4, ge=0.0)
     log_every_steps: int = Field(default=20, ge=1)
     eval_every_steps: int = Field(default=250, ge=1)
     checkpoint_every_steps: int = Field(default=1000, ge=1)

@@ -60,8 +60,8 @@ class FlaVarlenMeta:
     cu_seqlens: Tensor
     cu_seqlens_cpu: Tensor | None
     chunk_indices: Tensor | None
-    start_idx: Tensor
-    row_end: Tensor
+    start_idx: Tensor | None = None
+    row_end: Tensor | None = None
 
 
 def prepare_fla_varlen(reset_mask: Tensor, chunk_size: int = 64) -> FlaVarlenMeta:
@@ -632,7 +632,13 @@ def _delta_rule_fla(
         out = o_t.view(b, t, h, d).transpose(1, 2).to(orig_dtype)
         if not output_final_state or final_states is None:
             return out, q.new_empty((b, h, 0, 0), dtype=torch.float32)
-        last_seg = torch.searchsorted(meta.start_idx, meta.row_end, right=False) - 1
+        start_idx = meta.start_idx if meta.start_idx is not None else meta.cu_seqlens[:-1]
+        row_end = (
+            meta.row_end
+            if meta.row_end is not None
+            else (torch.arange(b, device=q.device, dtype=torch.long) + 1) * t
+        )
+        last_seg = torch.searchsorted(start_idx, row_end, right=False) - 1
         return out, final_states[last_seg].to(torch.float32)
 
     o_t, s_out_opt = fla_chunk_delta_rule(

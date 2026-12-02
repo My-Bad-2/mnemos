@@ -34,6 +34,60 @@ if TYPE_CHECKING:
     from mnemos.data.loader import ShardCorpus
 
 LN2: float = math.log(2.0)
+_BIGRAM_CHUNK_BYTES: int = 8 * 1024 * 1024  # 8 MiB chunks bound NumPy peak RAM to ~24 MiB on multi-GB shards
+
+
+def _accumulate_transitions(
+    data: np.ndarray,
+    *,
+    vocab_size: int,
+    out_counts: np.ndarray,
+    prev_byte: int | None,
+) -> tuple[int | None, int]:
+    """Stream consecutive pair counts into `out_counts` in bounded RAM chunks."""
+    raw = np.asarray(data)
+    if prev_byte is not None and not (0 <= prev_byte < vocab_size):
+        raise ValueError(f"prev_byte {prev_byte} out of range [0, {vocab_size}).")
+
+    n = int(raw.shape[0])
+    if n == 0:
+        return prev_byte, 0
+
+    is_u8 = vocab_size == 256 and raw.dtype == np.uint8
+    if not is_u8:
+        first_sym = int(raw[0])
+        last_sym = int(raw[-1])
+        if not (0 <= first_sym < vocab_size and 0 <= last_sym < vocab_size):
+            raise ValueError(f"Byte IDs out of range [0, {vocab_size}).")
+    else:
+        first_sym = int(raw[0])
+        last_sym = int(raw[-1])
+
+    added = 0
+    if prev_byte is not None:
+        out_counts[prev_byte, first_sym] += 1
+        added += 1
+
+    if n > 1:
+        num_bins = vocab_size * vocab_size
+        flat_counts = out_counts.reshape(-1)
+        for lo in range(0, n - 1, _BIGRAM_CHUNK_BYTES):
+            hi = min(n, lo + _BIGRAM_CHUNK_BYTES + 1)
+            chunk = raw[lo:hi]
+            if is_u8:
+                prev = chunk[:-1].astype(np.uint16)
+                prev <<= np.uint16(8)
+                prev |= chunk[1:]
+                pairs = prev
+            else:
+                chunk_i64 = np.asarray(chunk, dtype=np.int64)
+                if int(chunk_i64.min()) < 0 or int(chunk_i64.max()) >= vocab_size:
+                    raise ValueError(f"Byte IDs out of range [0, {vocab_size}).")
+                pairs = chunk_i64[:-1] * vocab_size + chunk_i64[1:]
+            flat_counts += np.bincount(pairs, minlength=num_bins)
+        added += n - 1
+
+    return last_sym, added
 
 
 class ByteBigram:
@@ -85,45 +139,22 @@ class ByteBigram:
         self._log2_probs = None
         self._cached_torch_log_p = None
 
-    def _coerce_symbol_array(self, data: np.ndarray) -> np.ndarray:
-        v = self._vocab_size
-        if v == 256 and np.asarray(data).dtype == np.uint8:
-            return np.asarray(data, dtype=np.uint8)
-        arr = np.asarray(data, dtype=np.int64)
-        if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) >= v):
-            raise ValueError(f"Byte IDs out of range [0, {v}).")
-        return arr
-
     def update_from_array(self, data: np.ndarray, *, prev_byte: int | None = None) -> int | None:
-        """Accumulate bigram counts from a 1-D byte/symbol array in a single vectorized pass.
+        """Accumulate bigram counts from a 1-D byte/symbol array in bounded-RAM chunks.
 
         Pass `prev_byte` from the tail of the previous shard to preserve exact cross-shard counts.
         Returns the last symbol of `data` (or `prev_byte` if `data` is empty).
         """
-        v = self._vocab_size
-        if prev_byte is not None and not (0 <= prev_byte < v):
-            raise ValueError(f"prev_byte {prev_byte} out of range [0, {v}).")
-
-        arr = self._coerce_symbol_array(data)
-        n = arr.shape[0]
-        if n == 0:
-            return prev_byte
-
-        self._invalidate_cache()
-
-        if prev_byte is not None:
-            self._counts[prev_byte, int(arr[0])] += 1
-            self._total_transitions += 1
-
-        if n > 1:
-            prev = arr[:-1].astype(np.int64, copy=False)
-            nxt = arr[1:].astype(np.int64, copy=False)
-            pairs = prev * v + nxt
-            hist = np.bincount(pairs, minlength=v * v).reshape(v, v)
-            self._counts += hist
-            self._total_transitions += n - 1
-
-        return int(arr[-1])
+        last_sym, added = _accumulate_transitions(
+            data,
+            vocab_size=self._vocab_size,
+            out_counts=self._counts,
+            prev_byte=prev_byte,
+        )
+        if added > 0:
+            self._invalidate_cache()
+            self._total_transitions += added
+        return last_sym
 
     def fit_bytes(self, raw: bytes | bytearray | memoryview | np.ndarray) -> ByteBigram:
         """Count all consecutive byte transitions in a contiguous byte buffer."""
@@ -148,30 +179,27 @@ class ByteBigram:
         return self._log2_probs
 
     def evaluate_bpb_arrays(self, arrays: Iterable[np.ndarray]) -> tuple[float, int]:
-        """Compute exact held-out bigram BPB across an iterable of symbol arrays.
+        """Compute exact held-out bigram BPB across an iterable of symbol arrays in bounded RAM.
 
         Returns `(bpb, num_transitions)`.
         """
-        log2_p = self.log2_probs
-        total_bits = 0.0
+        v = self._vocab_size
+        eval_counts = np.zeros((v, v), dtype=np.int64)
         total_pairs = 0
         prev_byte: int | None = None
 
         for raw in arrays:
-            arr = self._coerce_symbol_array(raw)
-            n = arr.shape[0]
-            if n == 0:
-                continue
-            if prev_byte is not None:
-                total_bits -= float(log2_p[prev_byte, int(arr[0])])
-                total_pairs += 1
-            if n > 1:
-                total_bits -= float(log2_p[arr[:-1], arr[1:]].sum(dtype=np.float64))
-                total_pairs += n - 1
-            prev_byte = int(arr[-1])
+            prev_byte, added = _accumulate_transitions(
+                raw,
+                vocab_size=v,
+                out_counts=eval_counts,
+                prev_byte=prev_byte,
+            )
+            total_pairs += added
 
         if total_pairs == 0:
             raise ValueError("Cannot evaluate bigram BPB on fewer than 2 total bytes.")
+        total_bits = -float(np.sum(eval_counts * self.log2_probs, dtype=np.float64))
         return total_bits / total_pairs, total_pairs
 
     def evaluate_corpus_bpb(self, corpus: ShardCorpus) -> tuple[float, int]:
@@ -190,16 +218,18 @@ class ByteBigram:
         total_bytes = 0
         for raw in arrays:
             raw_arr = np.asarray(raw)
-            if raw_arr.size == 0:
+            n = int(raw_arr.size)
+            if n == 0:
                 continue
-            if vocab_size == 256 and raw_arr.dtype == np.uint8:
-                arr = raw_arr
-            else:
-                arr = np.asarray(raw_arr, dtype=np.int64)
-                if int(arr.min()) < 0 or int(arr.max()) >= vocab_size:
-                    raise ValueError(f"Byte IDs out of range [0, {vocab_size}).")
-            counts += np.bincount(arr, minlength=vocab_size)
-            total_bytes += int(arr.size)
+            is_u8 = vocab_size == 256 and raw_arr.dtype == np.uint8
+            for lo in range(0, n, _BIGRAM_CHUNK_BYTES):
+                chunk = raw_arr[lo : lo + _BIGRAM_CHUNK_BYTES]
+                if not is_u8:
+                    chunk = np.asarray(chunk, dtype=np.int64)
+                    if int(chunk.min()) < 0 or int(chunk.max()) >= vocab_size:
+                        raise ValueError(f"Byte IDs out of range [0, {vocab_size}).")
+                counts += np.bincount(chunk, minlength=vocab_size)
+            total_bytes += n
 
         if total_bytes == 0:
             raise ValueError("Cannot compute unigram entropy on 0 bytes.")

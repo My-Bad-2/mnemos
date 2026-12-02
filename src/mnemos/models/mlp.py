@@ -35,9 +35,9 @@ if TYPE_CHECKING:
 class ByteMLPLoss:
     """Structured loss output from `ByteMLP.compute_loss`."""
 
-    total_loss: Tensor  # Scalar optimization objective (ce_loss + z_loss_weight * z_loss)
+    total_loss: Tensor  # Scalar optimization objective (ce_loss + z_loss)
     ce_loss: Tensor  # Scalar cross-entropy in nats
-    z_loss: Tensor  # Scalar mean(logsumexp(logits)^2)
+    z_loss: Tensor  # Scalar weighted z-loss (z_loss_weight * mean(logsumexp(logits)^2))
     bpb: Tensor  # Scalar bits-per-byte (ce_loss / ln(2))
 
 
@@ -95,7 +95,7 @@ class ByteMLP(nn.Module):
         return self.lm_head(x)
 
     def compute_loss(
-        self, context: Tensor, target: Tensor, *, z_loss_weight: float = 0.0
+        self, context: Tensor, target: Tensor, *, z_loss_weight: float = 1e-4
     ) -> ByteMLPLoss:
         """Compute cross-entropy (nats), optional z-loss, and bits-per-byte (BPB) in Triton."""
         if z_loss_weight < 0.0:
@@ -106,7 +106,13 @@ class ByteMLP(nn.Module):
             )
 
         logits = self.forward(context)
-        weights = torch.ones((logits.shape[0],), device=logits.device, dtype=torch.float32)
-        ce_loss, z_loss, _ = fused_ce_z_loss(logits, target, weights)
-        total_loss = ce_loss + z_loss_weight * z_loss if z_loss_weight > 0.0 else ce_loss
+        wt_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+        weights = torch.ones((logits.shape[0],), device=logits.device, dtype=wt_dtype)
+        ce_loss, raw_z_loss, _ = fused_ce_z_loss(logits, target, weights)
+        if z_loss_weight > 0.0:
+            z_loss = raw_z_loss * z_loss_weight
+            total_loss = ce_loss + z_loss
+        else:
+            z_loss = ce_loss.new_zeros(())
+            total_loss = ce_loss
         return ByteMLPLoss(total_loss=total_loss, ce_loss=ce_loss, z_loss=z_loss, bpb=ce_loss / LN2)

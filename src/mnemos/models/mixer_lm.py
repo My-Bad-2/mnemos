@@ -23,7 +23,7 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from mnemos.config import ModeFlag, Phase2ModelConfig, SpecialByte
-from mnemos.kernels import fused_ce_z_loss, require_cuda
+from mnemos.kernels import fused_add_rms_norm, fused_ce_z_loss, require_cuda
 from mnemos.models.bigram import LN2
 from mnemos.nn.block import FastWeightBlock
 from mnemos.nn.layers import Linear
@@ -65,9 +65,9 @@ class MixerCache:
 class MixerLossOutput:
     """Structured loss output from `MnemosMixerLM.compute_loss` (zero forced GPU-CPU syncs)."""
 
-    total_loss: Tensor  # Scalar optimization objective (ce_loss + z_loss_weight * z_loss)
+    total_loss: Tensor  # Scalar optimization objective (ce_loss + z_loss)
     ce_loss: Tensor  # Scalar cross-entropy in nats over valid target positions
-    z_loss: Tensor  # Scalar mean(logsumexp(logits)^2) over valid target positions
+    z_loss: Tensor  # Scalar weighted z-loss (z_loss_weight * mean(logsumexp(logits)^2)) over valid targets
     bpb: Tensor  # Scalar bits-per-byte (ce_loss / ln(2))
     active_tokens: Tensor  # 0-D on-device count of valid unmasked target positions
 
@@ -150,6 +150,8 @@ class MnemosMixerLM(nn.Module):
         cache: MixerCache | None = None,
         scan_mode: DeltaRuleMode = "auto",
         return_cache: Literal[False] = False,
+        cu_seqlens: Tensor | None = None,
+        chunk_indices: Tensor | None = None,
     ) -> Tensor: ...
 
     @overload
@@ -163,6 +165,8 @@ class MnemosMixerLM(nn.Module):
         cache: MixerCache | None = None,
         scan_mode: DeltaRuleMode = "auto",
         return_cache: Literal[True],
+        cu_seqlens: Tensor | None = None,
+        chunk_indices: Tensor | None = None,
     ) -> tuple[Tensor, MixerCache]: ...
 
     def _encode_hidden(
@@ -175,6 +179,8 @@ class MnemosMixerLM(nn.Module):
         cache: MixerCache | None = None,
         scan_mode: DeltaRuleMode = "auto",
         return_cache: bool = False,
+        cu_seqlens: Tensor | None = None,
+        chunk_indices: Tensor | None = None,
     ) -> tuple[Tensor, NGramCache | None, list[MixerLayerState]]:
         require_cuda(input_ids, "input_ids")
         if input_ids.ndim != 2:
@@ -202,7 +208,10 @@ class MnemosMixerLM(nn.Module):
             x = x.to(dtype=torch.get_autocast_dtype("cuda"))
 
         use_ckpt = (
-            self.training and self.config.grad_checkpointing and cache is None and not return_cache
+            self.training
+            and self.config.use_full_checkpointing
+            and cache is None
+            and not return_cache
         )
 
         fla_varlen: FlaVarlenMeta | None = None
@@ -213,38 +222,39 @@ class MnemosMixerLM(nn.Module):
             and scan_mode in ("auto", "chunkwise")
             and x.dtype != torch.float64
         ):
-            fla_varlen = prepare_fla_varlen(eff_reset, chunk_size=self.config.chunk_size)
+            if cu_seqlens is not None and chunk_indices is not None:
+                fla_varlen = FlaVarlenMeta(
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_cpu=None,
+                    chunk_indices=chunk_indices,
+                )
+            else:
+                fla_varlen = prepare_fla_varlen(eff_reset, chunk_size=self.config.chunk_size)
 
         next_layers: list[MixerLayerState] = []
 
-        for idx, block in enumerate(self.blocks):
-            assert isinstance(block, FastWeightBlock)
-            layer_state = cache.layers[idx] if cache is not None else None
-
-            if use_ckpt:
+        if use_ckpt:
+            for block in self.blocks:
+                assert isinstance(block, FastWeightBlock)
 
                 def _run_block(
                     hidden: Tensor,
                     r_mask: Tensor | None,
-                    cu_seqlens: Tensor | None,
-                    chunk_indices: Tensor | None,
+                    cu_seq: Tensor | None,
+                    chunk_idx: Tensor | None,
                     start_idx: Tensor | None,
                     row_end: Tensor | None,
                     blk: FastWeightBlock = block,
                 ) -> Tensor:
                     meta = (
                         FlaVarlenMeta(
-                            cu_seqlens=cu_seqlens,
+                            cu_seqlens=cu_seq,
                             cu_seqlens_cpu=None,
-                            chunk_indices=chunk_indices,
+                            chunk_indices=chunk_idx,
                             start_idx=start_idx,
                             row_end=row_end,
                         )
-                        if (
-                            cu_seqlens is not None
-                            and start_idx is not None
-                            and row_end is not None
-                        )
+                        if cu_seq is not None
                         else None
                     )
                     y_blk, _ = blk(
@@ -269,20 +279,31 @@ class MnemosMixerLM(nn.Module):
                         use_reentrant=False,
                     ),
                 )
-            else:
-                x, next_st = block(
-                    x,
-                    reset_mask=eff_reset,
-                    state=layer_state,
-                    scan_mode=scan_mode,
-                    fla_varlen=fla_varlen,
-                    need_state=return_cache,
-                )
+            return self.final_norm(x), next_ngram, next_layers
 
-                if return_cache:
-                    next_layers.append(next_st)
+        residual: Tensor | None = None
+        for idx, block in enumerate(self.blocks):
+            assert isinstance(block, FastWeightBlock)
+            layer_state = cache.layers[idx] if cache is not None else None
+            x, residual, next_st = block.forward_with_residual(
+                x,
+                residual,
+                reset_mask=eff_reset,
+                state=layer_state,
+                scan_mode=scan_mode,
+                fla_varlen=fla_varlen,
+                need_state=return_cache,
+            )
+            if return_cache:
+                next_layers.append(next_st)
 
-        return x, next_ngram, next_layers
+        if residual is not None:
+            normed, _ = fused_add_rms_norm(
+                x, residual, self.final_norm.weight, eps=self.final_norm.eps
+            )
+        else:
+            normed = self.final_norm(x)
+        return normed, next_ngram, next_layers
 
     def forward(
         self,
@@ -294,9 +315,11 @@ class MnemosMixerLM(nn.Module):
         cache: MixerCache | None = None,
         scan_mode: DeltaRuleMode = "auto",
         return_cache: bool = False,
+        cu_seqlens: Tensor | None = None,
+        chunk_indices: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, MixerCache]:
         """Forward pass mapping `(B, T)` byte/control IDs to `(B, T, vocab_size)` logits."""
-        x, next_ngram, next_layers = self._encode_hidden(
+        normed_x, next_ngram, next_layers = self._encode_hidden(
             input_ids,
             reset_mask=reset_mask,
             source_tags=source_tags,
@@ -304,8 +327,10 @@ class MnemosMixerLM(nn.Module):
             cache=cache,
             scan_mode=scan_mode,
             return_cache=return_cache,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
-        logits = self.lm_head(self.final_norm(x))
+        logits = self.lm_head(normed_x)
         if not return_cache:
             return logits
 
@@ -326,6 +351,8 @@ class MnemosMixerLM(nn.Module):
         source_tags: Tensor | None = None,
         mode: ModeFlag | int | Tensor = ModeFlag.FACTUAL,
         scan_mode: DeltaRuleMode = "auto",
+        cu_seqlens: Tensor | None = None,
+        chunk_indices: Tensor | None = None,
     ) -> Tensor:
         """Compute `(B, T)` per-position cross-entropy in bits."""
         logits = self.forward(
@@ -335,6 +362,8 @@ class MnemosMixerLM(nn.Module):
             mode=mode,
             scan_mode=scan_mode,
             return_cache=False,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
         logits_acc = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
         log_z = torch.logsumexp(logits_acc, dim=-1)
@@ -388,9 +417,11 @@ class MnemosMixerLM(nn.Module):
         reset_mask: Tensor | None = None,
         source_tags: Tensor | None = None,
         mode: ModeFlag | int | Tensor = ModeFlag.FACTUAL,
-        z_loss_weight: float = 0.0,
+        z_loss_weight: float = 1e-4,
         ignore_bos_targets: bool = True,
         scan_mode: DeltaRuleMode = "auto",
+        cu_seqlens: Tensor | None = None,
+        chunk_indices: Tensor | None = None,
     ) -> MixerLossOutput:
         """Compute cross-entropy, z-loss, and BPB with zero host syncs and exact provenance gating."""
         if targets.shape != input_ids.shape:
@@ -407,6 +438,8 @@ class MnemosMixerLM(nn.Module):
             mode=mode,
             scan_mode=scan_mode,
             return_cache=False,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
         tgt = targets.to(torch.long)
         weights, active_tokens = self._resolve_loss_weights(
@@ -417,8 +450,13 @@ class MnemosMixerLM(nn.Module):
             ignore_bos_targets=ignore_bos_targets,
         )
         wt_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
-        ce_loss, z_loss, _ = fused_ce_z_loss(logits, tgt, weights.to(wt_dtype))
-        total_loss = ce_loss + z_loss_weight * z_loss if z_loss_weight > 0.0 else ce_loss
+        ce_loss, raw_z_loss, _ = fused_ce_z_loss(logits, tgt, weights.to(wt_dtype))
+        if z_loss_weight > 0.0:
+            z_loss = raw_z_loss * z_loss_weight
+            total_loss = ce_loss + z_loss
+        else:
+            z_loss = ce_loss.new_zeros(())
+            total_loss = ce_loss
         return MixerLossOutput(
             total_loss=total_loss,
             ce_loss=ce_loss,

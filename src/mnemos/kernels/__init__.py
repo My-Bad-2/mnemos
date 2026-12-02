@@ -29,25 +29,36 @@ def require_cuda(tensor: Tensor, name: str = "tensor") -> None:
 
 from mnemos.kernels.conv_gates import fused_conv_silu_norm_gates  # noqa: E402
 from mnemos.kernels.delta_step import fused_delta_rule_step  # noqa: E402
+from mnemos.kernels.embed import fused_byte_ngram_embed  # noqa: E402
 from mnemos.kernels.fla_delta import fla_chunk_delta_rule  # noqa: E402
 from mnemos.kernels.loss import fused_ce_z_loss  # noqa: E402
+from mnemos.kernels.muon import fused_muon_post_ns, fused_muon_pre_ns  # noqa: E402
 from mnemos.kernels.ngram_hash import fused_ngram_hash  # noqa: E402
 from mnemos.kernels.norms import (  # noqa: E402
     fused_add_rms_norm,
     fused_head_rms_gate,
     fused_rms_norm,
 )
-from mnemos.kernels.swiglu import fused_swiglu  # noqa: E402
+from mnemos.kernels.swiglu import (  # noqa: E402
+    fused_swiglu,
+    fused_swiglu_down,
+    fused_swiglu_ffn_selective,
+)
 
 __all__ = [
     "fla_chunk_delta_rule",
     "fused_add_rms_norm",
+    "fused_byte_ngram_embed",
     "fused_ce_z_loss",
     "fused_conv_silu_norm_gates",
     "fused_delta_rule_step",
     "fused_head_rms_gate",
+    "fused_muon_post_ns",
+    "fused_muon_pre_ns",
     "fused_ngram_hash",
     "fused_rms_norm",
     "fused_swiglu",
+    "fused_swiglu_down",
+    "fused_swiglu_ffn_selective",
     "require_cuda",
 ]

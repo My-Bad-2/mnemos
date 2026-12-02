@@ -205,11 +205,14 @@ def compile_step[F: Callable[..., Any]](
     enable: bool = True,
     fullgraph: bool = True,
     dynamic: bool = False,
+    mode: str | None = None,
 ) -> F:
     """Compile a CUDA step directly via `torch.compile` with static-shape discipline."""
     _ = spec
     if not enable:
         return fn
+    if mode is not None:
+        return cast("F", torch.compile(fn, fullgraph=fullgraph, dynamic=dynamic, mode=mode))
     return cast("F", torch.compile(fn, fullgraph=fullgraph, dynamic=dynamic))
 
 

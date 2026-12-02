@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass
+import math
 import queue
 import threading
 from typing import TYPE_CHECKING
@@ -41,6 +42,32 @@ _PACKED_STATE_VERSION: int = 1
 _BOS_ID: int = int(SpecialByte.BOS)  # 256
 
 
+def build_varlen_numpy(
+    reset_mask_np: np.ndarray, chunk_size: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build FLA `cu_seqlens` and `chunk_indices` on CPU without CUDA stream syncs."""
+    b, t = reset_mask_np.shape
+    doc_starts = reset_mask_np.copy()
+    doc_starts[:, 0] = True
+    start_idx = np.flatnonzero(doc_starts.reshape(-1)).astype(np.int64)
+    cu_seqlens = np.empty(start_idx.shape[0] + 1, dtype=np.int64)
+    cu_seqlens[:-1] = start_idx
+    cu_seqlens[-1] = b * t
+
+    eff_chunk = chunk_size if chunk_size in (16, 32, 64) else 64
+    lens = np.diff(cu_seqlens)
+    chunk_counts = (lens + (eff_chunk - 1)) // eff_chunk
+    total_chunks = int(chunk_counts.sum())
+    seg_id = np.repeat(np.arange(chunk_counts.shape[0], dtype=np.int64), chunk_counts)
+    seg_start = np.empty(chunk_counts.shape[0], dtype=np.int64)
+    seg_start[0] = 0
+    if chunk_counts.shape[0] > 1:
+        np.cumsum(chunk_counts[:-1], out=seg_start[1:])
+    intra_chunk_idx = np.arange(total_chunks, dtype=np.int64) - seg_start[seg_id]
+    chunk_indices = np.ascontiguousarray(np.stack((seg_id, intra_chunk_idx), axis=1))
+    return cu_seqlens, chunk_indices
+
+
 @dataclass(frozen=True, slots=True)
 class PackedSequenceBatch:
     """A packed batch of BOS-delimited byte sequences ready for Phase 2+ models."""
@@ -50,6 +77,8 @@ class PackedSequenceBatch:
     reset_mask: Tensor  # (B, T), torch.bool; True at every BOS document boundary
     num_tokens: int  # B * T total sequence positions
     num_bytes: int  # Exact count of real UTF-8 byte targets (targets < 256)
+    cu_seqlens: Tensor | None = None
+    chunk_indices: Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -68,6 +97,8 @@ class _PrefetchItem:
     num_tokens: int
     num_bytes: int
     snapshot: _CursorSnapshot | None
+    n_cu: int = 0
+    n_ci: int = 0
     error: BaseException | None = None
 
 
@@ -107,6 +138,8 @@ class PackedSequenceLoader:
         device: torch.device | str = "cpu",
         rank: int = 0,
         world_size: int = 1,
+        chunk_size: int | None = None,
+        stratified_max_bytes: int | None = None,
     ) -> None:
         if batch_size < 1:
             msg = f"batch_size must be >= 1, got {batch_size}."
@@ -122,6 +155,16 @@ class PackedSequenceLoader:
         if corpus.total_docs < 1:
             msg = f"Corpus '{corpus.split}' contains 0 documents."
             raise ValueError(msg)
+        if chunk_size is not None and chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1 when specified, got {chunk_size}.")
+        eff_loop = shuffle if loop is None else loop
+        if stratified_max_bytes is not None:
+            if stratified_max_bytes < 1:
+                raise ValueError(
+                    f"stratified_max_bytes must be >= 1 when specified, got {stratified_max_bytes}."
+                )
+            if shuffle or eff_loop:
+                raise ValueError("stratified_max_bytes requires shuffle=False and loop=False.")
 
         doc_offsets = corpus.doc_offsets
         packed_offsets = doc_offsets + np.arange(corpus.total_docs + 1, dtype=np.int64)
@@ -141,17 +184,33 @@ class PackedSequenceLoader:
         self.span = span
         self.shuffle = shuffle
         self.seed = seed
-        self.loop = shuffle if loop is None else loop
+        self.loop = eff_loop
         self.drop_last = drop_last
         self.prefetch_batches = prefetch_batches
         self.device = torch.device(device)
         self.rank = rank
         self.world_size = world_size
+        self.chunk_size = chunk_size
+        self.stratified_max_bytes = stratified_max_bytes
 
         self._doc_offsets: np.ndarray = doc_offsets
         self._packed_offsets: np.ndarray = packed_offsets
         self._total_packed: int = total_packed
         self._num_starts: int = num_starts
+
+        # Stratified window starts spanning 0%..100% of the split when evaluating with a byte cap
+        self._stratified_starts: np.ndarray | None = None
+        if stratified_max_bytes is not None and stratified_max_bytes < corpus.total_bytes:
+            total_windows = (num_starts - 1) // seq_len + 1
+            est_windows = math.ceil(
+                (stratified_max_bytes / seq_len) * (total_packed / max(1, corpus.total_bytes))
+            ) + 1
+            target_windows = min(total_windows, max(1, est_windows))
+            if target_windows < total_windows:
+                win_ids = np.floor(
+                    np.linspace(0, total_windows - 1, num=target_windows, endpoint=True)
+                ).astype(np.int64)
+                self._stratified_starts = win_ids * seq_len
 
         # Worker-side mutable cursor & RNG (advanced by producer)
         self._rng: np.random.Generator = (
@@ -159,7 +218,9 @@ class PackedSequenceLoader:
             if world_size > 1
             else np.random.default_rng(seed)
         )
-        if world_size > 1 and not shuffle:
+        if self._stratified_starts is not None:
+            self._cursor_pos = rank * batch_size
+        elif world_size > 1 and not shuffle:
             self._cursor_pos: int = (
                 (rank * batch_size * seq_len) % num_starts
                 if self.loop
@@ -183,9 +244,13 @@ class PackedSequenceLoader:
         # Pre-allocated host ring buffers (pinned int16 on CUDA avoids per-step cudaHostAlloc)
         ring_size = (prefetch_batches + 2) if prefetch_batches > 0 else 2
         self._ring_size = ring_size
-        total_pin_bytes = ring_size * batch_size * span * 2
+        max_tokens = batch_size * seq_len
+        varlen_bytes_per_slot = ((max_tokens + 1) + (max_tokens * 2)) * 8 if chunk_size is not None else 0
+        total_pin_bytes = ring_size * (batch_size * span * 2 + varlen_bytes_per_slot)
         want_pin = self.device.type == "cuda" and can_pin_host_bytes(total_pin_bytes)
         slots: list[Tensor] = []
+        cu_slots: list[Tensor] = []
+        ci_slots: list[Tensor] = []
         pin_ok = want_pin
         for _ in range(ring_size):
             t = torch.empty((batch_size, span), dtype=torch.int16)
@@ -195,9 +260,28 @@ class PackedSequenceLoader:
                 except RuntimeError:
                     pin_ok = False
             slots.append(t)
+            if chunk_size is not None:
+                cu = torch.empty((max_tokens + 1,), dtype=torch.int64)
+                ci = torch.empty((max_tokens, 2), dtype=torch.int64)
+                if pin_ok:
+                    try:
+                        cu = cu.pin_memory()
+                        ci = ci.pin_memory()
+                    except RuntimeError:
+                        pin_ok = False
+                cu_slots.append(cu)
+                ci_slots.append(ci)
         self._pin_memory = pin_ok
         self._host_slots: tuple[Tensor, ...] = tuple(slots)
         self._host_np_slots: tuple[np.ndarray, ...] = tuple(t.numpy() for t in self._host_slots)
+        self._cu_slots: tuple[Tensor, ...] | None = tuple(cu_slots) if chunk_size is not None else None
+        self._ci_slots: tuple[Tensor, ...] | None = tuple(ci_slots) if chunk_size is not None else None
+        self._cu_np_slots: tuple[np.ndarray, ...] | None = (
+            tuple(t.numpy() for t in self._cu_slots) if self._cu_slots is not None else None
+        )
+        self._ci_np_slots: tuple[np.ndarray, ...] | None = (
+            tuple(t.numpy() for t in self._ci_slots) if self._ci_slots is not None else None
+        )
         self._ring_events: tuple[Any, ...] = tuple(
             torch.cuda.Event() if self._pin_memory else None for _ in range(ring_size)
         )
@@ -272,6 +356,17 @@ class PackedSequenceLoader:
                 doc_idx += 1
 
     def _next_starts(self) -> np.ndarray | None:
+        if self._stratified_starts is not None:
+            total = int(self._stratified_starts.shape[0])
+            if self._cursor_pos >= total:
+                return None
+            count = min(self.batch_size, total - self._cursor_pos)
+            if self.drop_last and count < self.batch_size:
+                return None
+            starts = self._stratified_starts[self._cursor_pos : self._cursor_pos + count]
+            self._cursor_pos += count * self.world_size
+            return starts
+
         if self.shuffle:
             return self._rng.integers(0, self._num_starts, size=self.batch_size, dtype=np.int64)
 
@@ -307,6 +402,18 @@ class PackedSequenceLoader:
 
         num_tokens = count * self.seq_len
         num_bytes = int(np.count_nonzero(host_np[:, 1:] < _BOS_ID))
+        n_cu = 0
+        n_ci = 0
+        if (
+            self.chunk_size is not None
+            and self._cu_np_slots is not None
+            and self._ci_np_slots is not None
+        ):
+            cu_np, ci_np = build_varlen_numpy(host_np[:, :-1] == _BOS_ID, self.chunk_size)
+            n_cu = int(cu_np.shape[0])
+            n_ci = int(ci_np.shape[0])
+            self._cu_np_slots[slot_idx][:n_cu] = cu_np
+            self._ci_np_slots[slot_idx][:n_ci] = ci_np
 
         self._prod_step += 1
         self._prod_tokens += num_tokens
@@ -325,6 +432,8 @@ class PackedSequenceLoader:
             num_tokens=num_tokens,
             num_bytes=num_bytes,
             snapshot=snapshot,
+            n_cu=n_cu,
+            n_ci=n_ci,
         )
 
     def _release_slot(self, slot_idx: int, *, record_cuda_event: bool) -> None:
@@ -338,12 +447,24 @@ class PackedSequenceLoader:
 
     def _finalize_slot(self, item: _PrefetchItem) -> PackedSequenceBatch:
         host_t = self._host_slots[item.slot_idx][: item.rows]
+        cu_t: Tensor | None = None
+        ci_t: Tensor | None = None
         try:
             if self.device.type != "cpu":
                 dev_i16 = host_t.to(self.device, non_blocking=self._pin_memory)
                 seq_t = dev_i16.to(dtype=torch.long)
+                if self._cu_slots is not None and self._ci_slots is not None:
+                    cu_t = self._cu_slots[item.slot_idx][: item.n_cu].to(
+                        self.device, non_blocking=self._pin_memory
+                    )
+                    ci_t = self._ci_slots[item.slot_idx][: item.n_ci].to(
+                        self.device, non_blocking=self._pin_memory
+                    )
             else:
                 seq_t = host_t.to(dtype=torch.long).clone()
+                if self._cu_slots is not None and self._ci_slots is not None:
+                    cu_t = self._cu_slots[item.slot_idx][: item.n_cu].clone()
+                    ci_t = self._ci_slots[item.slot_idx][: item.n_ci].clone()
         finally:
             self._release_slot(item.slot_idx, record_cuda_event=self._pin_memory)
 
@@ -353,6 +474,8 @@ class PackedSequenceLoader:
             reset_mask=seq_t[:, :-1] == _BOS_ID,
             num_tokens=item.num_tokens,
             num_bytes=item.num_bytes,
+            cu_seqlens=cu_t,
+            chunk_indices=ci_t,
         )
 
     def _start_prefetcher(self) -> None:
@@ -528,6 +651,10 @@ class PackedSequenceLoader:
             self._stop_prefetcher()
             self._host_slots = ()
             self._host_np_slots = ()
+            self._cu_slots = None
+            self._ci_slots = None
+            self._cu_np_slots = None
+            self._ci_np_slots = None
             self._ring_events = ()
             self._closed = True
 

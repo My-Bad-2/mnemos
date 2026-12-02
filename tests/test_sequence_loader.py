@@ -56,6 +56,7 @@ def test_phase2_configs_exact_plan_parameter_counts_and_guards() -> None:
     assert m_cfg.expected_total_params == 23_095_488
 
     t_cfg = Phase2TrainConfig()
+    assert t_cfg.z_loss_weight == pytest.approx(1e-4)
     assert t_cfg.total_bytes is None
     assert t_cfg.epochs is None
     assert t_cfg.max_steps is None

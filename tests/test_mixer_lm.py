@@ -217,10 +217,23 @@ def test_mixer_lm_z_loss_scaling_provenance_mask_and_bos_isolation() -> None:
     )
     tgt = torch.tensor([[65, 66, 67, int(SpecialByte.BOS), 68, 69, 70, 71]], device=dev, dtype=torch.long)
 
-    # 1. z_loss_weight scales linearly (not squared)
+    # 1. Default z_loss_weight is 1e-4 and z_loss reports weighted z_loss_weight * mean(lse^2)
+    out_def = model.compute_loss(x, tgt)
+    valid = tgt.ne(int(SpecialByte.BOS)) & tgt.ne(int(SpecialByte.PAD))
+    with torch.no_grad():
+        logits_def = model(x)
+        ref_z_raw = torch.logsumexp(logits_def.float(), dim=-1)[valid].square().mean()
+    assert float(out_def.z_loss.item()) > 0.0
+    assert torch.allclose(out_def.z_loss, 1e-4 * ref_z_raw, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(out_def.total_loss, out_def.ce_loss + out_def.z_loss, atol=1e-6, rtol=1e-6)
+
     out0 = model.compute_loss(x, tgt, z_loss_weight=0.0)
+    assert float(out0.z_loss.item()) == 0.0
+    assert torch.allclose(out0.total_loss, out0.ce_loss, atol=1e-6, rtol=1e-6)
+
     out_w = model.compute_loss(x, tgt, z_loss_weight=0.25)
-    assert torch.allclose(out_w.total_loss, out0.ce_loss + 0.25 * out0.z_loss, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(out_w.z_loss, 2500.0 * out_def.z_loss, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_w.total_loss, out0.ce_loss + out_w.z_loss, atol=1e-6, rtol=1e-6)
 
     # 2. Automatic BOS state isolation when reset_mask=None matches explicit reset_mask
     logits_auto = model(x, reset_mask=None)

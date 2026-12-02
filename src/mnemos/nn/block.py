@@ -61,6 +61,7 @@ class FastWeightBlock(nn.Module):
         decay_bias_init: float = 4.0,
         rms_norm_eps: float = 1e-6,
         residual_depth: int | None = None,
+        selective_checkpoint: bool = False,
     ) -> None:
         super().__init__()
         self.norm1 = RMSNorm(d_model, eps=rms_norm_eps)
@@ -76,7 +77,12 @@ class FastWeightBlock(nn.Module):
             residual_depth=residual_depth,
         )
         self.norm2 = RMSNorm(d_model, eps=rms_norm_eps)
-        self.ffn = SwiGLU(d_model, ffn_hidden, residual_depth=residual_depth)
+        self.ffn = SwiGLU(
+            d_model,
+            ffn_hidden,
+            residual_depth=residual_depth,
+            selective_checkpoint=selective_checkpoint,
+        )
 
     @classmethod
     def from_config(cls, config: Phase2ModelConfig) -> FastWeightBlock:
@@ -91,6 +97,7 @@ class FastWeightBlock(nn.Module):
             decay_bias_init=config.decay_bias_init,
             rms_norm_eps=config.rms_norm_eps,
             residual_depth=config.n_layers,
+            selective_checkpoint=config.use_selective_checkpointing,
         )
 
     @property
@@ -103,9 +110,10 @@ class FastWeightBlock(nn.Module):
         self.norm2.reset_parameters()
         self.ffn.reset_parameters()
 
-    def forward(
+    def forward_with_residual(
         self,
         x: Tensor,
+        residual: Tensor | None = None,
         *,
         reset_mask: Tensor | None = None,
         state: MixerLayerState | None = None,
@@ -113,19 +121,25 @@ class FastWeightBlock(nn.Module):
         scan_mode: DeltaRuleMode = "auto",
         fla_varlen: FlaVarlenMeta | None = None,
         need_state: bool = True,
-    ) -> tuple[Tensor, MixerLayerState]:
+    ) -> tuple[Tensor, Tensor, MixerLayerState]:
+        """Run block, returning unfused `(ffn_out, x_mid, next_state)` so callers fuse next norm add."""
+        if residual is None:
+            x_in = x
+            norm1_x = self.norm1(x_in)
+        else:
+            norm1_x, x_in = fused_add_rms_norm(x, residual, self.norm1.weight, eps=self.norm1.eps)
+
         can_fast_stateless = (
             not need_state
             and state is None
             and surprise is None
             and self.mixer.scalar_gates
             and scan_mode in ("auto", "chunkwise")
-            and x.dtype != torch.float64
+            and x_in.dtype != torch.float64
         )
         if can_fast_stateless:
             m = self.mixer
             assert m.gate_proj.bias is not None
-            norm1_x = self.norm1(x)
             qkv_raw = m.qkv_proj(norm1_x)
             gates_raw = _aligned_linear(norm1_x, m.gate_proj.weight, m.gate_proj.bias)
             q_fla, k_fla, v_eff_fla, g_fla, beta_fla = fused_conv_silu_norm_gates(
@@ -142,8 +156,8 @@ class FastWeightBlock(nn.Module):
                 v_eff_fla,
                 g_fla,
                 beta_fla,
-                bsz=x.shape[0],
-                seq_len=x.shape[1],
+                bsz=x_in.shape[0],
+                seq_len=x_in.shape[1],
                 chunk_size=m.chunk_size,
                 fla_varlen=fla_varlen,
                 reset_mask=reset_mask,
@@ -152,18 +166,18 @@ class FastWeightBlock(nn.Module):
                 o_bthd, m.head_norm_weight, m.out_gate(norm1_x), eps=m.rms_norm_eps
             )
             norm2_x, x_mid = fused_add_rms_norm(
-                m.out_proj(gated), x, self.norm2.weight, eps=self.norm2.eps
+                m.out_proj(gated), x_in, self.norm2.weight, eps=self.norm2.eps
             )
-            x_out = x_mid + self.ffn(norm2_x)
+            ffn_out = self.ffn(norm2_x)
             empty_state = MixerLayerState(
-                conv_state=x.new_empty(0),
-                conv_resets=x.new_empty(0, dtype=torch.bool),
-                fast_state=x.new_empty((x.shape[0], m.n_heads, 0, 0), dtype=torch.float32),
+                conv_state=x_in.new_empty(0),
+                conv_resets=x_in.new_empty(0, dtype=torch.bool),
+                fast_state=x_in.new_empty((x_in.shape[0], m.n_heads, 0, 0), dtype=torch.float32),
             )
-            return x_out, empty_state
+            return ffn_out, x_mid, empty_state
 
         mix_out, next_state = self.mixer(
-            self.norm1(x),
+            norm1_x,
             reset_mask=reset_mask,
             state=state,
             surprise=surprise,
@@ -171,8 +185,31 @@ class FastWeightBlock(nn.Module):
             fla_varlen=fla_varlen,
             need_state=need_state,
         )
-        norm2_x, x_mid = fused_add_rms_norm(mix_out, x, self.norm2.weight, eps=self.norm2.eps)
-        return x_mid + self.ffn(norm2_x), next_state
+        norm2_x, x_mid = fused_add_rms_norm(mix_out, x_in, self.norm2.weight, eps=self.norm2.eps)
+        return self.ffn(norm2_x), x_mid, next_state
+
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        reset_mask: Tensor | None = None,
+        state: MixerLayerState | None = None,
+        surprise: Tensor | None = None,
+        scan_mode: DeltaRuleMode = "auto",
+        fla_varlen: FlaVarlenMeta | None = None,
+        need_state: bool = True,
+    ) -> tuple[Tensor, MixerLayerState]:
+        ffn_out, x_mid, next_state = self.forward_with_residual(
+            x,
+            None,
+            reset_mask=reset_mask,
+            state=state,
+            surprise=surprise,
+            scan_mode=scan_mode,
+            fla_varlen=fla_varlen,
+            need_state=need_state,
+        )
+        return x_mid + ffn_out, next_state
 
 
 __all__ = ["FastWeightBlock"]

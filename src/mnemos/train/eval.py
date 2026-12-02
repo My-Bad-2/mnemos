@@ -21,10 +21,10 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 
 from mnemos.data.loader import ByteWindowLoader
 from mnemos.device import autocast_ctx, probe_device
+from mnemos.kernels import fused_ce_z_loss
 from mnemos.models.bigram import LN2, ByteBigram
 
 if TYPE_CHECKING:
@@ -127,11 +127,18 @@ def evaluate_mlp_bpb(
     was_training = model.training
     model.eval()
 
+    eval_stride = 1
+    if max_bytes is not None:
+        num_windows = max(1, corpus.total_bytes - model.config.context_len)
+        if max_bytes < num_windows:
+            eval_stride = max(1, num_windows // max_bytes)
+
     loader = ByteWindowLoader(
         corpus,
         batch_size=batch_size,
         context_len=model.config.context_len,
         shuffle=False,
+        stride=eval_stride,
         loop=False,
         drop_last=False,
         device=dev,
@@ -158,9 +165,10 @@ def evaluate_mlp_bpb(
             ctx = autocast_ctx(amp_spec) if amp_spec is not None else nullcontext()
             with ctx:
                 logits = model(context)
-            logits_f32 = logits.float() if logits.dtype != torch.float32 else logits
-            batch_nats = F.cross_entropy(logits_f32, target.to(torch.long), reduction="sum")
-            total_nats_t = total_nats_t + batch_nats.to(acc_dtype)
+            wt_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+            ones = torch.ones((count,), device=dev, dtype=wt_dtype)
+            _, _, per_tok_ce = fused_ce_z_loss(logits, target.to(torch.long), ones)
+            total_nats_t = total_nats_t + per_tok_ce.to(acc_dtype).sum()
             total_bytes += count
 
             if max_bytes is not None and total_bytes >= max_bytes:

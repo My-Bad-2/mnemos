@@ -109,7 +109,8 @@ def test_byte_loss_module_matches_pytorch_ce_and_z_loss() -> None:
     ref_total = ref_ce + 1e-4 * ref_z
 
     assert torch.allclose(out.ce_loss, ref_ce, rtol=1e-6, atol=1e-6)
-    assert torch.allclose(out.z_loss, ref_z, rtol=1e-6, atol=1e-6)
+    assert torch.allclose(out.z_loss, 1e-4 * ref_z, rtol=1e-6, atol=1e-6)
+    assert torch.allclose(out.total, out.ce_loss + out.z_loss, rtol=1e-6, atol=1e-6)
     assert torch.allclose(out.total, ref_total, rtol=1e-6, atol=1e-6)
     assert torch.allclose(out.bpb, ref_ce / math.log(2.0), rtol=1e-6, atol=1e-6)
 

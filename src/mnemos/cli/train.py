@@ -69,6 +69,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Contiguous bytes per sampled span unfolded into windows (default: 64 when divisible).",
     )
     parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument(
+        "--z-loss-weight",
+        type=float,
+        default=None,
+        help="Weighted z-loss coefficient (default: 1e-4; 0.0 disables).",
+    )
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument(
         "--deterministic",
@@ -137,6 +143,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             updates["window_chunk_len"] = args.window_chunk_len
         if args.keep_last_checkpoints is not None:
             updates["keep_last_checkpoints"] = args.keep_last_checkpoints
+        if args.z_loss_weight is not None:
+            updates["z_loss_weight"] = args.z_loss_weight
         if args.deterministic:
             updates["deterministic"] = True
         if args.compile:
@@ -151,6 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             updates["monitor"] = cfg.monitor.model_copy(update=mon_updates)
         if updates:
             cfg = cfg.model_copy(update=updates)
+            cfg = TrainConfig.model_validate(cfg.model_dump())
     else:
         context_len = args.context_len if args.context_len is not None else 8
         batch_size = args.batch_size if args.batch_size is not None else 4096
@@ -169,6 +178,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch_size=batch_size,
             window_chunk_len=window_chunk_len,
             lr=args.lr,
+            z_loss_weight=args.z_loss_weight if args.z_loss_weight is not None else 1e-4,
             log_every_steps=args.log_every,
             eval_every_steps=args.eval_every,
             checkpoint_every_steps=args.ckpt_every,
@@ -185,8 +195,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(
         f"[mnemos-train] device={resolved_dev} | batch_size={cfg.batch_size} | "
-        f"chunk_len={cfg.window_chunk_len} | compile={cfg.compile_model} | "
-        f"deterministic={cfg.deterministic}",
+        f"chunk_len={cfg.window_chunk_len} | z_loss_weight={cfg.z_loss_weight:g} | "
+        f"compile={cfg.compile_model} | deterministic={cfg.deterministic}",
         flush=True,
     )
 

@@ -161,6 +161,9 @@ def test_phase2_train_saves_gate_report_and_training_curve(tmp_path: Path) -> No
     report = json.loads((out_dir / "gate_report.json").read_text(encoding="utf-8"))
     assert "flops_per_byte" in report
     assert "cache_bytes_per_stream" in report
+    train_recs = [r for r in JsonlMetricTailer(res.metrics_path).poll() if r.event == "train"]
+    assert train_recs
+    assert all(r.z_loss is not None and 0.0 < r.z_loss < 0.1 for r in train_recs)
 
 
 @pytest.mark.bpb
@@ -188,3 +191,28 @@ def test_mnemos_train_p2_cli_smoke_builds_25m_and_runs_1_step(tmp_path: Path) ->
     assert rc in {0, 1}
     assert (out_dir / "checkpoints" / "final" / "weights.safetensors").exists()
     assert (out_dir / "gate_report.json").exists()
+
+    out_dir_zero = tmp_path / "cli_p2_zero_z"
+    rc_zero = train_p2_cli_main(
+        [
+            "--shard-dir",
+            str(shard_dir),
+            "--output-dir",
+            str(out_dir_zero),
+            "--seq-len",
+            "64",
+            "--batch-size",
+            "2",
+            "--max-steps",
+            "1",
+            "--z-loss-weight",
+            "0.0",
+            "--no-compile",
+            "--device",
+            "cuda",
+        ]
+    )
+    assert rc_zero in {0, 1}
+    zero_recs = [r for r in JsonlMetricTailer(out_dir_zero / "metrics.jsonl").poll() if r.event == "train"]
+    assert zero_recs
+    assert zero_recs[-1].z_loss == 0.0

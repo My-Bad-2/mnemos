@@ -56,7 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grad-accum", type=int, default=None)
     parser.add_argument("--muon-lr", type=float, default=None)
     parser.add_argument("--adamw-lr", type=float, default=None)
-    parser.add_argument("--z-loss-weight", type=float, default=None)
+    parser.add_argument(
+        "--z-loss-weight",
+        type=float,
+        default=None,
+        help="Weighted z-loss coefficient (default: 1e-4; 0.0 disables).",
+    )
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--deterministic", action="store_true", help="Force deterministic kernels.")
     parser.add_argument("--log-every", type=int, default=None)
@@ -95,7 +100,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--grad-checkpoint",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable block activation checkpointing to reduce peak VRAM (default: disabled).",
+        help="Enable/disable full block activation checkpointing (default: disabled).",
+    )
+    parser.add_argument(
+        "--grad-checkpoint-mode",
+        choices=["none", "selective", "full"],
+        default=None,
+        help="Activation checkpointing granularity: none, selective (FFN only), or full (entire blocks).",
     )
     parser.add_argument("--live-plot", action="store_true", help="Open detached live Matplotlib GUI.")
     parser.add_argument(
@@ -139,7 +150,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     updates: dict[str, object] = {key: val for key, val in field_map.items() if val is not None}
     if args.deterministic:
         updates["deterministic"] = True
-    if args.grad_checkpoint is not None:
+    if args.grad_checkpoint_mode is not None:
+        ckpt_val: bool | str = (
+            False
+            if args.grad_checkpoint_mode == "none"
+            else (True if args.grad_checkpoint_mode == "full" else "selective")
+        )
+        updates["model"] = base_cfg.model.model_copy(update={"grad_checkpointing": ckpt_val})
+    elif args.grad_checkpoint is not None:
         updates["model"] = base_cfg.model.model_copy(
             update={"grad_checkpointing": bool(args.grad_checkpoint)}
         )
@@ -169,7 +187,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"[mnemos-train-p2] device={resolved_dev} | dtype={spec.amp_dtype} | "
             f"compile={cfg.compile_model} | grad_ckpt={cfg.model.grad_checkpointing} | "
-            f"batch_size={cfg.batch_size} | grad_accum={cfg.grad_accum_steps}",
+            f"batch_size={cfg.batch_size} | grad_accum={cfg.grad_accum_steps} | "
+            f"z_loss_weight={cfg.z_loss_weight:g}",
             flush=True,
         )
 

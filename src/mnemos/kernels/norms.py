@@ -24,6 +24,18 @@ from torch import Tensor
 
 from mnemos.kernels import require_cuda
 
+_SM_COUNTS: dict[int, int] = {}
+
+
+def _sm_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _SM_COUNTS.get(idx)
+    if cached is not None:
+        return cached
+    count = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+    _SM_COUNTS[idx] = count
+    return count
+
 
 @triton.autotune(
     configs=[
@@ -92,34 +104,40 @@ def _rms_norm_bwd_kernel(
     BLOCK_D: tl.constexpr,
 ) -> None:
     pid = tl.program_id(0)
-    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    num_progs = tl.num_programs(0)
     cols = tl.arange(0, BLOCK_D)
-    row_mask = rows < N
     col_mask = cols < D
-    mask = row_mask[:, None] & col_mask[None, :]
     acc_t = tl.float64 if IS_FP64 else tl.float32
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(acc_t) if HAS_WEIGHT else tl.zeros((BLOCK_D,), dtype=acc_t)
+    acc_dw = tl.zeros((BLOCK_D,), dtype=acc_t)
 
-    x = tl.load(x_ptr + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(acc_t)
-    dy = tl.load(dy_ptr + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(acc_t)
-    rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0).to(acc_t)
+    row_start = pid * BLOCK_M
+    stride_rows = num_progs * BLOCK_M
+    while row_start < N:
+        rows = row_start + tl.arange(0, BLOCK_M)
+        row_mask = rows < N
+        mask = row_mask[:, None] & col_mask[None, :]
 
-    y_hat = x * rstd[:, None]
-    if HAS_WEIGHT:
-        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(acc_t)
-        dy_w = dy * w[None, :]
-    else:
-        dy_w = dy
+        x = tl.load(x_ptr + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(acc_t)
+        dy = tl.load(dy_ptr + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(acc_t)
+        rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0).to(acc_t)
 
-    mean_dot = tl.sum(dy_w * y_hat, axis=1) / D
-    dx = rstd[:, None] * (dy_w - y_hat * mean_dot[:, None])
-    if HAS_DRES:
-        dres = tl.load(dres_ptr + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(acc_t)
-        dx = dx + dres
-    tl.store(dx_ptr + rows[:, None] * D + cols[None, :], dx, mask=mask)
+        y_hat = x * rstd[:, None]
+        dy_w = (dy * w[None, :]) if HAS_WEIGHT else dy
+
+        mean_dot = tl.sum(dy_w * y_hat, axis=1) / D
+        dx = rstd[:, None] * (dy_w - y_hat * mean_dot[:, None])
+        if HAS_DRES:
+            dres = tl.load(dres_ptr + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(acc_t)
+            dx = dx + dres
+        tl.store(dx_ptr + rows[:, None] * D + cols[None, :], dx, mask=mask)
+
+        if HAS_WEIGHT and NEED_DW:
+            acc_dw += tl.sum(tl.where(mask, dy * y_hat, 0.0), axis=0)
+        row_start += stride_rows
 
     if HAS_WEIGHT and NEED_DW:
-        dw_acc = tl.sum(tl.where(mask, dy * y_hat, 0.0), axis=0)
-        tl.store(dw_partial_ptr + pid * D + cols, dw_acc, mask=col_mask)
+        tl.store(dw_partial_ptr + pid * D + cols, acc_dw, mask=col_mask)
 
 
 @triton.autotune(
@@ -245,39 +263,48 @@ def _head_rms_gate_bwd_kernel(
 ) -> None:
     pid_m = tl.program_id(0)
     pid_h = tl.program_id(1)
-    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    num_m_progs = tl.num_programs(0)
     cols = tl.arange(0, BLOCK_D)
-    row_mask = rows < N
     col_mask = cols < D
-    mask = row_mask[:, None] & col_mask[None, :]
     acc_t = tl.float64 if IS_FP64 else tl.float32
-
-    offs = (rows[:, None] * H + pid_h) * D + cols[None, :]
-    o = tl.load(o_ptr + offs, mask=mask, other=0.0).to(acc_t)
-    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(acc_t)
-    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(acc_t)
-    rstd = tl.load(rstd_ptr + rows * H + pid_h, mask=row_mask, other=0.0).to(acc_t)
     w = tl.load(w_ptr + pid_h * D + cols, mask=col_mask, other=0.0).to(acc_t)
+    acc_dw = tl.zeros((BLOCK_D,), dtype=acc_t)
 
-    g_clamped = tl.minimum(tl.maximum(g, -500.0), 500.0) if IS_FP64 else g
-    sig = (1.0 / (1.0 + tl.exp(-g_clamped))) if IS_FP64 else tl.sigmoid(g)
-    g_silu = g * sig
-    dsilu = sig * (1.0 + g * (1.0 - sig))
+    row_start = pid_m * BLOCK_M
+    stride_rows = num_m_progs * BLOCK_M
+    while row_start < N:
+        rows = row_start + tl.arange(0, BLOCK_M)
+        row_mask = rows < N
+        mask = row_mask[:, None] & col_mask[None, :]
 
-    y_hat = o * rstd[:, None]
-    o_norm = y_hat * w[None, :]
-    dg = dout * o_norm * dsilu
-    tl.store(dg_ptr + offs, dg, mask=mask)
+        offs = (rows[:, None] * H + pid_h) * D + cols[None, :]
+        o = tl.load(o_ptr + offs, mask=mask, other=0.0).to(acc_t)
+        g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(acc_t)
+        dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(acc_t)
+        rstd = tl.load(rstd_ptr + rows * H + pid_h, mask=row_mask, other=0.0).to(acc_t)
 
-    do_norm = dout * g_silu
-    do_w = do_norm * w[None, :]
-    mean_dot = tl.sum(do_w * y_hat, axis=1) / D
-    do = rstd[:, None] * (do_w - y_hat * mean_dot[:, None])
-    tl.store(do_ptr + offs, do, mask=mask)
+        g_clamped = tl.minimum(tl.maximum(g, -500.0), 500.0) if IS_FP64 else g
+        sig = (1.0 / (1.0 + tl.exp(-g_clamped))) if IS_FP64 else tl.sigmoid(g)
+        g_silu = g * sig
+        dsilu = sig * (1.0 + g * (1.0 - sig))
+
+        y_hat = o * rstd[:, None]
+        o_norm = y_hat * w[None, :]
+        dg = dout * o_norm * dsilu
+        tl.store(dg_ptr + offs, dg, mask=mask)
+
+        do_norm = dout * g_silu
+        do_w = do_norm * w[None, :]
+        mean_dot = tl.sum(do_w * y_hat, axis=1) / D
+        do = rstd[:, None] * (do_w - y_hat * mean_dot[:, None])
+        tl.store(do_ptr + offs, do, mask=mask)
+
+        if NEED_DW:
+            acc_dw += tl.sum(tl.where(mask, do_norm * y_hat, 0.0), axis=0)
+        row_start += stride_rows
 
     if NEED_DW:
-        dw_acc = tl.sum(tl.where(mask, do_norm * y_hat, 0.0), axis=0)
-        tl.store(dw_partial_ptr + (pid_m * H + pid_h) * D + cols, dw_acc, mask=col_mask)
+        tl.store(dw_partial_ptr + (pid_m * H + pid_h) * D + cols, acc_dw, mask=col_mask)
 
 
 def _acc_dtype(x: Tensor) -> torch.dtype:
@@ -295,10 +322,15 @@ def _rms_norm_fwd_op(x: Tensor, weight: Tensor | None, eps: float) -> tuple[Tens
     w_c = weight.contiguous() if weight is not None else None
     block_d = max(16, int(triton.next_power_of_2(dim)))
     if num_rows > 0:
-        def grid(meta: dict[str, int]) -> tuple[int]:
-            return (int(triton.cdiv(num_rows, meta["BLOCK_M"])),)
-
-        cast("Any", _rms_norm_fwd_kernel)[grid](
+        det = torch.are_deterministic_algorithms_enabled()
+        kernel = cast("Any", _rms_norm_fwd_kernel.fn if det else _rms_norm_fwd_kernel)
+        grid = (
+            (int(triton.cdiv(num_rows, 8)),)
+            if det
+            else lambda meta: (int(triton.cdiv(num_rows, meta["BLOCK_M"])),)
+        )
+        extra_kw: dict[str, int] = {"BLOCK_M": 8, "num_warps": 4} if det else {}
+        kernel[grid](
             x_2d,
             w_c if w_c is not None else x_2d,
             y,
@@ -309,6 +341,7 @@ def _rms_norm_fwd_op(x: Tensor, weight: Tensor | None, eps: float) -> tuple[Tens
             HAS_WEIGHT=w_c is not None,
             IS_FP64=x_2d.dtype == torch.float64,
             BLOCK_D=block_d,
+            **extra_kw,
         )
     return y.view(x.shape), rstd
 
@@ -345,13 +378,16 @@ def _rms_norm_bwd_op(
     dx = torch.empty_like(x_2d)
     block_d = max(16, int(triton.next_power_of_2(dim)))
     block_m = 16 if block_d <= 512 else 4
-    num_ctas = int(triton.cdiv(num_rows, block_m))
+    num_ctas = min(_sm_count(x_2d.device) * 4, int(triton.cdiv(num_rows, block_m)))
     dw_partial = (
         torch.empty((num_ctas, dim), device=x.device, dtype=acc_dt)
         if (need_w and w_c is not None)
         else torch.empty((1, 1), device=x.device, dtype=acc_dt)
     )
-    cast("Any", _rms_norm_bwd_kernel)[(num_ctas,)](
+    det = torch.are_deterministic_algorithms_enabled()
+    kernel = cast("Any", _rms_norm_bwd_kernel.fn if det else _rms_norm_bwd_kernel)
+    extra_kw: dict[str, int] = {"num_warps": 4} if det else {}
+    kernel[(num_ctas,)](
         x_2d,
         w_c if w_c is not None else x_2d,
         rstd,
@@ -367,6 +403,7 @@ def _rms_norm_bwd_op(
         IS_FP64=x_2d.dtype == torch.float64,
         BLOCK_M=block_m,
         BLOCK_D=block_d,
+        **extra_kw,
     )
     dw = (
         dw_partial.sum(dim=0).to(w_c.dtype)
@@ -430,10 +467,15 @@ def _add_rms_norm_fwd_op(
     w_c = weight.contiguous() if weight is not None else None
     block_d = max(16, int(triton.next_power_of_2(dim)))
     if num_rows > 0:
-        def grid(meta: dict[str, int]) -> tuple[int]:
-            return (int(triton.cdiv(num_rows, meta["BLOCK_M"])),)
-
-        cast("Any", _add_rms_norm_fwd_kernel)[grid](
+        det = torch.are_deterministic_algorithms_enabled()
+        kernel = cast("Any", _add_rms_norm_fwd_kernel.fn if det else _add_rms_norm_fwd_kernel)
+        grid = (
+            (int(triton.cdiv(num_rows, 8)),)
+            if det
+            else lambda meta: (int(triton.cdiv(num_rows, meta["BLOCK_M"])),)
+        )
+        extra_kw: dict[str, int] = {"BLOCK_M": 8, "num_warps": 4} if det else {}
+        kernel[grid](
             x_2d,
             res_2d,
             w_c if w_c is not None else x_2d,
@@ -446,6 +488,7 @@ def _add_rms_norm_fwd_op(
             HAS_WEIGHT=w_c is not None,
             IS_FP64=x_2d.dtype == torch.float64,
             BLOCK_D=block_d,
+            **extra_kw,
         )
     return normed.view(x.shape), updated.view(x.shape), rstd
 
@@ -502,13 +545,16 @@ def _add_rms_norm_bwd_op(
     dx = torch.empty_like(upd_2d)
     block_d = max(16, int(triton.next_power_of_2(dim)))
     block_m = 16 if block_d <= 512 else 4
-    num_ctas = int(triton.cdiv(num_rows, block_m))
+    num_ctas = min(_sm_count(upd_2d.device) * 4, int(triton.cdiv(num_rows, block_m)))
     dw_partial = (
         torch.empty((num_ctas, dim), device=updated.device, dtype=acc_dt)
         if (need_w and w_c is not None)
         else torch.empty((1, 1), device=updated.device, dtype=acc_dt)
     )
-    cast("Any", _rms_norm_bwd_kernel)[(num_ctas,)](
+    det = torch.are_deterministic_algorithms_enabled()
+    kernel = cast("Any", _rms_norm_bwd_kernel.fn if det else _rms_norm_bwd_kernel)
+    extra_kw: dict[str, int] = {"num_warps": 4} if det else {}
+    kernel[(num_ctas,)](
         upd_2d,
         w_c if w_c is not None else upd_2d,
         rstd,
@@ -524,6 +570,7 @@ def _add_rms_norm_bwd_op(
         IS_FP64=upd_2d.dtype == torch.float64,
         BLOCK_M=block_m,
         BLOCK_D=block_d,
+        **extra_kw,
     )
     dw = (
         dw_partial.sum(dim=0).to(w_c.dtype)
@@ -601,10 +648,15 @@ def _head_rms_gate_fwd_op(
     rstd = torch.empty((num_rows, n_heads), device=o_c.device, dtype=acc_dt)
     block_d = max(16, int(triton.next_power_of_2(head_dim)))
     if num_rows > 0:
-        def grid(meta: dict[str, int]) -> tuple[int, int]:
-            return (int(triton.cdiv(num_rows, meta["BLOCK_M"])), n_heads)
-
-        cast("Any", _head_rms_gate_fwd_kernel)[grid](
+        det = torch.are_deterministic_algorithms_enabled()
+        kernel = cast("Any", _head_rms_gate_fwd_kernel.fn if det else _head_rms_gate_fwd_kernel)
+        grid = (
+            (int(triton.cdiv(num_rows, 8)), n_heads)
+            if det
+            else lambda meta: (int(triton.cdiv(num_rows, meta["BLOCK_M"])), n_heads)
+        )
+        extra_kw: dict[str, int] = {"BLOCK_M": 8, "num_warps": 4} if det else {}
+        kernel[grid](
             o_c,
             w_c,
             g_c,
@@ -616,6 +668,7 @@ def _head_rms_gate_fwd_op(
             eps=eps,
             IS_FP64=o_c.dtype == torch.float64,
             BLOCK_D=block_d,
+            **extra_kw,
         )
     return out, rstd
 
@@ -650,13 +703,19 @@ def _head_rms_gate_bwd_op(
     dg = torch.empty_like(g_c)
     block_d = max(16, int(triton.next_power_of_2(head_dim)))
     block_m = 32 if block_d <= 256 else 16
-    num_m = int(triton.cdiv(num_rows, block_m))
+    num_m = min(
+        max(1, (_sm_count(o_c.device) * 4) // max(1, n_heads)),
+        int(triton.cdiv(num_rows, block_m)),
+    )
     dw_partial = (
         torch.empty((num_m, n_heads, head_dim), device=o_c.device, dtype=acc_dt)
         if need_w
         else torch.empty((1, 1, 1), device=o_c.device, dtype=acc_dt)
     )
-    cast("Any", _head_rms_gate_bwd_kernel)[(num_m, n_heads)](
+    det = torch.are_deterministic_algorithms_enabled()
+    kernel = cast("Any", _head_rms_gate_bwd_kernel.fn if det else _head_rms_gate_bwd_kernel)
+    extra_kw: dict[str, int] = {"num_warps": 4} if det else {}
+    kernel[(num_m, n_heads)](
         o_c,
         w_c,
         g_c,
@@ -672,6 +731,7 @@ def _head_rms_gate_bwd_op(
         IS_FP64=o_c.dtype == torch.float64,
         BLOCK_M=block_m,
         BLOCK_D=block_d,
+        **extra_kw,
     )
     dw = dw_partial.sum(dim=0).reshape(w_c.shape).to(w_c.dtype) if need_w else torch.empty(0, device=o_c.device, dtype=w_c.dtype)
     return do, dw, dg

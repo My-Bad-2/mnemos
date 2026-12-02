@@ -160,10 +160,16 @@ def _ce_z_loss_fwd_op(
     lse_buf = torch.empty_like(ce_tok)
     block_v = max(16, int(triton.next_power_of_2(vocab)))
 
-    def grid(meta: dict[str, int]) -> tuple[int]:
-        return (int(triton.cdiv(num_rows, meta["BLOCK_M"])),)
+    det = torch.are_deterministic_algorithms_enabled()
+    kernel = cast("Any", _ce_z_loss_fwd_kernel.fn if det else _ce_z_loss_fwd_kernel)
+    grid = (
+        (int(triton.cdiv(num_rows, 16)),)
+        if det
+        else lambda meta: (int(triton.cdiv(num_rows, meta["BLOCK_M"])),)
+    )
+    extra_kw: dict[str, int] = {"BLOCK_M": 16, "num_warps": 4} if det else {}
 
-    cast("Any", _ce_z_loss_fwd_kernel)[grid](
+    kernel[grid](
         logits_2d,
         tgt_1d,
         wt_1d,
@@ -175,6 +181,7 @@ def _ce_z_loss_fwd_op(
         V=vocab,
         IS_FP64=logits.dtype == torch.float64,
         BLOCK_V=block_v,
+        **extra_kw,
     )
     return ce_tok.view(lead_shape), z_tok.view(lead_shape), lse_buf.view(lead_shape), denom
 
@@ -217,10 +224,16 @@ def _ce_z_loss_bwd_op(
     d_logits = torch.empty_like(logits_2d)
     block_v = max(16, int(triton.next_power_of_2(vocab)))
 
-    def grid(meta: dict[str, int]) -> tuple[int]:
-        return (int(triton.cdiv(num_rows, meta["BLOCK_M"])),)
+    det = torch.are_deterministic_algorithms_enabled()
+    kernel = cast("Any", _ce_z_loss_bwd_kernel.fn if det else _ce_z_loss_bwd_kernel)
+    grid = (
+        (int(triton.cdiv(num_rows, 16)),)
+        if det
+        else lambda meta: (int(triton.cdiv(num_rows, meta["BLOCK_M"])),)
+    )
+    extra_kw: dict[str, int] = {"BLOCK_M": 16, "num_warps": 4} if det else {}
 
-    cast("Any", _ce_z_loss_bwd_kernel)[grid](
+    kernel[grid](
         logits_2d,
         tgt_1d,
         wt_1d,
@@ -233,6 +246,7 @@ def _ce_z_loss_bwd_op(
         V=vocab,
         IS_FP64=logits.dtype == torch.float64,
         BLOCK_V=block_v,
+        **extra_kw,
     )
     return d_logits.view(*lead_shape, vocab)
 

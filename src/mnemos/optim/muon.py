@@ -16,6 +16,7 @@ Copyright [2026] [Yash Verma]
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,7 @@ import torch
 from torch import Tensor, nn
 from torch.optim import AdamW, Muon
 
+from mnemos.kernels import fused_muon_post_ns, fused_muon_pre_ns, require_cuda
 from mnemos.nn.layers import Linear
 
 if TYPE_CHECKING:
@@ -74,8 +76,123 @@ def split_parameters(model: nn.Module) -> ParameterSplit:
     )
 
 
+def _adjust_muon_lr(lr: float, adjust_lr_fn: str | None, param_shape: torch.Size) -> float:
+    a, b = int(param_shape[0]), int(param_shape[1])
+    if adjust_lr_fn is None or adjust_lr_fn == "original":
+        ratio = math.sqrt(max(1.0, a / b))
+    elif adjust_lr_fn == "match_rms_adamw":
+        ratio = 0.2 * math.sqrt(max(a, b))
+    elif adjust_lr_fn == "spectral_unclamped":
+        ratio = math.sqrt(a / b)
+    else:
+        ratio = 1.0
+    return lr * ratio
+
+
+class BatchedMuon(Muon):
+    """Hybrid Triton + batched-thin / addmm-wide Muon optimizer for CUDA parameters."""
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> Any:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr_raw = group["lr"]
+            lr = float(lr_raw.item()) if isinstance(lr_raw, Tensor) else float(lr_raw)
+            weight_decay = float(group["weight_decay"])
+            momentum = float(group["momentum"])
+            nesterov = bool(group["nesterov"])
+            a, b, c = group["ns_coefficients"]
+            eps = float(group["eps"])
+            ns_steps = int(group["ns_steps"])
+            adjust_lr_fn = group["adjust_lr_fn"]
+
+            if ns_steps >= 100:
+                raise ValueError(
+                    "Number of steps must be less than 100 for computational efficiency"
+                )
+
+            params_with_grad: list[Tensor] = []
+            grads: list[Tensor] = []
+            muon_momentum_bufs: list[Tensor] = []
+            has_complex = self._init_group(
+                group, params_with_grad, grads, muon_momentum_bufs
+            )
+            if has_complex:
+                raise ValueError("Complex parameters are not supported")
+            if not params_with_grad:
+                continue
+
+            decay_factor = 1.0 - lr * weight_decay
+            buckets: dict[tuple[tuple[int, int], torch.dtype, torch.device], list[int]] = defaultdict(list)
+            for idx, p in enumerate(params_with_grad):
+                require_cuda(p, "muon_param")
+                buckets[((int(p.shape[0]), int(p.shape[1])), p.dtype, p.device)].append(idx)
+
+            for (shape, _p_dtype, _dev), indices in buckets.items():
+                a_dim, b_dim = shape
+                adjusted_lr = _adjust_muon_lr(
+                    lr, adjust_lr_fn, params_with_grad[indices[0]].shape
+                )
+                transposed = a_dim > b_dim
+
+                if min(a_dim, b_dim) < 64 and len(indices) > 1:
+                    ogs = [
+                        fused_muon_pre_ns(
+                            muon_momentum_bufs[i],
+                            grads[i],
+                            momentum=momentum,
+                            nesterov=nesterov,
+                            eps=eps,
+                        )
+                        for i in indices
+                    ]
+                    stacked = torch.stack(ogs, dim=0)
+                    if transposed:
+                        stacked = stacked.transpose(-2, -1)
+                    for _ in range(ns_steps):
+                        gram = torch.bmm(stacked, stacked.transpose(-2, -1))
+                        gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+                        stacked = torch.baddbmm(stacked, gram_update, stacked, beta=a, alpha=1.0)
+                    if transposed:
+                        stacked = stacked.transpose(-2, -1)
+                    for k, idx in enumerate(indices):
+                        fused_muon_post_ns(
+                            params_with_grad[idx],
+                            stacked[k],
+                            decay_factor=decay_factor,
+                            neg_adj_lr=-adjusted_lr,
+                        )
+                else:
+                    for idx in indices:
+                        og = fused_muon_pre_ns(
+                            muon_momentum_bufs[idx],
+                            grads[idx],
+                            momentum=momentum,
+                            nesterov=nesterov,
+                            eps=eps,
+                        )
+                        work = og.T if transposed else og
+                        for _ in range(ns_steps):
+                            gram = work @ work.T
+                            gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+                            work = torch.addmm(work, gram_update, work, beta=a)
+                        ortho = work.T if transposed else work
+                        fused_muon_post_ns(
+                            params_with_grad[idx],
+                            ortho,
+                            decay_factor=decay_factor,
+                            neg_adj_lr=-adjusted_lr,
+                        )
+
+        return loss
+
+
 class MnemosOptim:
-    """Unified wrapper over native `torch.optim.Muon` + `torch.optim.AdamW`."""
+    """Unified wrapper over batched `Muon` + fused `torch.optim.AdamW`."""
 
     def __init__(self, model: nn.Module, cfg: OptimConfig) -> None:
         self.cfg = cfg
@@ -85,7 +202,7 @@ class MnemosOptim:
         )
 
         self.muon: Muon | None = (
-            Muon(
+            BatchedMuon(
                 self.split.muon_params,
                 lr=cfg.lr,
                 weight_decay=cfg.weight_decay,
