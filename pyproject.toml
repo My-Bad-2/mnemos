@@ -1,0 +1,172 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mnemos"
+version = "0.1.0"
+description = "MNEMOS is a hobby ML project"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license_file = "LICENSE.md"
+authors = [{ name = "Yash Verma", email = "yash.verma.28@pm.me" }]
+keywords = ["deep-learning", "jax", "pallas", "xla"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "chex>=0.1.92",
+    "einops>=0.8.2",
+    "equinox>=0.13.8",
+    "flax>=0.12.0",
+    "grain>=0.2.19",
+    "jax>=0.12.0",
+    "jaxtyping>=0.3.11",
+    "numpy>=2.5.5",
+    "optax>=0.2.9",
+    "orbax-checkpoint>=0.12.13",
+    "pydantic>=2.14.4",
+    "safetensors>=0.8.0",
+    "treescope>=0.1.11",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "jax[cuda13]>=0.12.0"
+]
+
+tpu = [
+    "jax[tpu]>=0.12.0"
+]
+data = [
+    "datasets>=5.2.0",
+    "huggingface-hub>=2.6.0",
+    "pyarrow>=26.0.1",
+    "requests>=2.34.2",
+    "xxhash>=4.1.0",
+    "zstandard>=0.26.0",
+]
+viz = [
+    "matplotlib>=3.11.2",
+]
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.40.2",
+    "beartype>=0.23.1",
+    "hypothesis>=6.170.32",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.17.6",
+    "setuptools>=84.2.1",
+]
+
+[project.scripts]
+mnemos-gate = "mnemos.cli.gate:main"
+mnemos-train = "mnemos.cli.train:main"
+mnemos-eval = "mnemos.cli.eval:main"
+mnemos-shard = "mnemos.cli.shard:main"
+mnemos-download = "mnemos.cli.download:main"
+mnemos-monitor = "mnemos.cli.monitor:main"
+mnemos-generate = "mnemos.cli.generate:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mnemos"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+exclude = ["checkpoints", "golden", "data", "runs", ".venv"]
+
+[tool.ruff.lint]
+select = [
+    "E", # pycodestyle errors
+    "W", # pycodestyle warnings
+    "F", # Pyflakes
+    "I", # isort
+    "B", # flake8-bugbear
+    "UP", # pyupgrade (Python 3.12+ syntax)
+    "SIM", # flake8-simplify
+    "NPY", # NumPy 2.x rules
+    "PT", # pytest best practices
+    "TCH", # flake8-type-checking
+    "PERF", # performance anti-patterns in hot loops
+    "RUF", # Ruff-specific rules
+]
+ignore = [
+    "F722", # Required for jaxtyping string shape annotations like Float[Array, "b t d"]
+    "F821", # Allow jaxtyping dimension symbols in annotations
+    "E501", # Line length handled by ruff format
+    "B008", # Allow default factory calls in Pydantic/dataclass fields
+    "PERF203", # Allow try-except in device/kernel dispatch paths
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "B011", "PT011"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mnemos", "ref_ops"]
+combine-as-imports = true
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+docstring-code-format = true
+
+[tool.basedpyright]
+pythonVersion = "3.14"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+include = ["src", "tests"]
+exclude = ["checkpoints", "golden", "data", "runs", ".venv"]
+extraPaths = ["src", "tests"]
+reportMissingTypeStubs = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+
+[tool.pytest.ini_options]
+minversion = "8.3"
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--tb=short",
+]
+markers = [
+    "eng: Phase 0 engine unit tests, double-precision 1e-6 gradcheck, and bit-identical determinism",
+    "golden: Golden-tensor parity tests (1e-5 f32 tolerance)",
+    "halu: Source-tag zero-gradient mask and suffix-automaton quote tests",
+    "bpb: Phase 1+ bits-per-byte evaluation, shard pipeline, and learner gate tests",
+    "viz: Live Matplotlib telemetry monitor tests (runs headless via Agg)",
+    "gpu: Requires an NVIDIA CUDA GPU",
+    "tpu: Requires a Google Cloud TPU",
+]
+filterwarnings = [
+    "error::UserWarning:mnemos.*",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src/mnemos"]
+omit = ["src/mnemos/cli/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@overload",
+]
